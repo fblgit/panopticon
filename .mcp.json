@@ -1,0 +1,18 @@
+{
+  "mcpServers": {
+    "dil": {
+      "type": "http",
+      "url": "http://localhost:8080/mcp?project=panopticon"
+    },
+    "anthropic-harness": {
+      "command": "node",
+      "args": [
+        "dist/src/index.js"
+      ],
+      "env": {
+        "PANOPTICON_PROVIDER": "default",
+        "PANOPTICON_PORT": "8419"
+      }
+    }
+  }
+}

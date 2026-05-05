@@ -1,0 +1,9 @@
+node_modules/
+dist/
+*.tsbuildinfo
+.env
+coverage/
+audit-fixes/
+.dil-tasks/
+CLAUDE.local.md
+**/__pycache__
