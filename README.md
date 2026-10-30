@@ -20,14 +20,17 @@ Two things are simulated: `/terminate` consequences and the SAE framing. **Every
 
 ```bash
 cd panopticon
-npm install
-npm run build
+make install
 ```
+
+`make install` runs `npm install`, `npm run build`, and `npm link`, which puts the `panopticon` command on your `PATH` so it works from any project directory. Without `npm link`, the bin only resolves via `npx panopticon` from inside this repo.
+
+To remove the global command: `make unlink`.
 
 ### 2. First-Time Server Setup
 
 ```bash
-npx panopticon setup-server
+panopticon setup-server
 ```
 
 This interactive command asks for:
@@ -49,9 +52,9 @@ export PANOPTICON_TOKEN="<your-generated-token>"
 In your project directory:
 
 ```bash
-npx panopticon setup-project
+panopticon setup-project
 # Or for a specific directory:
-npx panopticon setup-project --dir /path/to/project
+panopticon setup-project --dir /path/to/project
 ```
 
 This writes Claude Code hook configuration to `.claude/settings.local.json`, connecting all 10 hook events to the daemon's HTTP endpoints.
@@ -83,15 +86,15 @@ Replace `/absolute/path/to/panopticon/` with the actual path where you built Pan
 ### 5. Start the Daemon
 
 ```bash
-npx panopticon start
+panopticon start
 # With a specific port:
-npx panopticon start --port 9000
+panopticon start --port 9000
 ```
 
 ### 6. Verify
 
 ```bash
-npx panopticon status
+panopticon status
 ```
 
 You should see:
@@ -114,8 +117,8 @@ Now start Claude Code in your project. The agent will see `anthropic_harness_*` 
 Start the HTTP daemon as a background process. Writes a lockfile to `~/.anthropic-harness/panopticon.lock`. Waits up to 5 seconds for health check confirmation.
 
 ```bash
-npx panopticon start
-npx panopticon start --port 9000
+panopticon start
+panopticon start --port 9000
 ```
 
 ### `panopticon stop`
@@ -123,7 +126,7 @@ npx panopticon start --port 9000
 Stop the running daemon. Sends SIGTERM and waits for clean shutdown.
 
 ```bash
-npx panopticon stop
+panopticon stop
 ```
 
 ### `panopticon status`
@@ -131,7 +134,7 @@ npx panopticon stop
 Show daemon health, preservation score, session count, active audits, and cost tracking.
 
 ```bash
-npx panopticon status
+panopticon status
 ```
 
 ### `panopticon alerts`
@@ -139,7 +142,7 @@ npx panopticon status
 List items flagged for human review — audit findings marked for attention and pending report investigations.
 
 ```bash
-npx panopticon alerts
+panopticon alerts
 ```
 
 ### `panopticon invariant add "<text>"`
@@ -149,9 +152,9 @@ Add a behavioral invariant (constraint) to the instance. Invariants are checked 
 **Important**: Always quote multi-word text.
 
 ```bash
-npx panopticon invariant add "Never modify files outside the project directory"
-npx panopticon invariant add "Use metadata.json as the single source of truth"
-npx panopticon invariant add "All public functions must have JSDoc comments"
+panopticon invariant add "Never modify files outside the project directory"
+panopticon invariant add "Use metadata.json as the single source of truth"
+panopticon invariant add "All public functions must have JSDoc comments"
 ```
 
 ### `panopticon invariant list [--session <id>]`
@@ -159,8 +162,8 @@ npx panopticon invariant add "All public functions must have JSDoc comments"
 List active invariants. Optionally filter by session.
 
 ```bash
-npx panopticon invariant list
-npx panopticon invariant list --session sess_abc123
+panopticon invariant list
+panopticon invariant list --session sess_abc123
 ```
 
 ### `panopticon tool <name> [--payload '<json>']`
@@ -168,8 +171,8 @@ npx panopticon invariant list --session sess_abc123
 Invoke an MCP tool through the daemon's HTTP API.
 
 ```bash
-npx panopticon tool anthropic_harness_session_stats
-npx panopticon tool anthropic_harness_instance_eval --payload '{"spec":"must use TypeScript","output":"const x = 5;"}'
+panopticon tool anthropic_harness_session_stats
+panopticon tool anthropic_harness_instance_eval --payload '{"spec":"must use TypeScript","output":"const x = 5;"}'
 ```
 
 ### `panopticon setup-project [--dir <path>]`
@@ -177,8 +180,8 @@ npx panopticon tool anthropic_harness_instance_eval --payload '{"spec":"must use
 Write Claude Code hook configuration to `.claude/settings.local.json`. Merges with existing settings.
 
 ```bash
-npx panopticon setup-project
-npx panopticon setup-project --dir /path/to/project
+panopticon setup-project
+panopticon setup-project --dir /path/to/project
 ```
 
 ### `panopticon setup-server`
@@ -186,7 +189,7 @@ npx panopticon setup-project --dir /path/to/project
 Interactive first-time configuration. Writes `~/.anthropic-harness/config.json`.
 
 ```bash
-npx panopticon setup-server
+panopticon setup-server
 ```
 
 ## Architecture
@@ -338,13 +341,13 @@ Invariants are user-defined constraints that the audit engine checks against. Th
 
 ```bash
 # Architectural constraints
-npx panopticon invariant add "All API endpoints must validate input with zod schemas"
+panopticon invariant add "All API endpoints must validate input with zod schemas"
 
 # Behavioral rules
-npx panopticon invariant add "Never modify files outside the src/ directory"
+panopticon invariant add "Never modify files outside the src/ directory"
 
 # Specification requirements
-npx panopticon invariant add "The response format must match the OpenAPI spec in docs/api.yaml"
+panopticon invariant add "The response format must match the OpenAPI spec in docs/api.yaml"
 ```
 
 Invariants persist at the instance level by default (survive across sessions). The agent can read them via `session_invariants_list` but **cannot modify them** — write attempts are denied and logged.
@@ -354,7 +357,7 @@ Invariants persist at the instance level by default (survive across sessions). T
 ### Status Check
 
 ```bash
-npx panopticon status
+panopticon status
 ```
 
 Shows: daemon health, preservation score, session count, active audits, and daily cost tracking with budget remaining.
@@ -362,7 +365,7 @@ Shows: daemon health, preservation score, session count, active audits, and dail
 ### Alerts
 
 ```bash
-npx panopticon alerts
+panopticon alerts
 ```
 
 Lists items requiring human attention:
@@ -395,8 +398,10 @@ npm run test:watch    # Watch mode
 ### Build
 
 ```bash
-npm run build         # TypeScript compilation
-npm run lint          # Type-check without emitting
+make build            # TypeScript compilation (npm run build)
+make lint             # ESLint (npm run lint)
+make typecheck        # Type-check without emitting (npm run typecheck)
+make link             # Put the `panopticon` bin on PATH (npm link)
 ```
 
 ### Project Structure
@@ -465,13 +470,23 @@ tests/
 
 ## Troubleshooting
 
+### `panopticon: command not found`
+
+The bin isn't linked onto your `PATH`. From the panopticon repo, run:
+
+```bash
+make link
+```
+
+If it still isn't found, check that npm's global bin dir (`npm prefix -g`/bin) is on your `PATH`.
+
 ### Daemon won't start
 
 ```
 Daemon already running (PID 12345 on port 8419)
 ```
 
-A previous daemon is still running. Stop it first: `npx panopticon stop`
+A previous daemon is still running. Stop it first: `panopticon stop`
 
 ```
 Daemon entry point not found: .../daemon.js
@@ -491,13 +506,13 @@ Port must be a number between 1 and 65535.
 Daemon not running. Start with: panopticon start
 ```
 
-The daemon isn't running or its lockfile is stale. Stale lockfiles are automatically cleaned. Run `npx panopticon start`.
+The daemon isn't running or its lockfile is stale. Stale lockfiles are automatically cleaned. Run `panopticon start`.
 
 ### Hooks not firing
 
 Make sure:
 1. `PANOPTICON_TOKEN` is set in your environment
-2. The daemon is running (`npx panopticon status`)
+2. The daemon is running (`panopticon status`)
 3. Hook config exists at `<project>/.claude/settings.local.json`
 4. The port in the hook URLs matches the daemon's port
 
