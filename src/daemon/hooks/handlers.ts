@@ -11,7 +11,7 @@
 import { randomUUID } from 'node:crypto';
 import type { Database } from 'better-sqlite3';
 import { log } from '../../logger.js';
-import { GOVERNANCE_HOOK_CONTEXT } from '../../governance.js';
+import { GOVERNANCE_HOOK_CONTEXT, POST_TOOL_USE_CONTEXT } from '../../governance.js';
 import {
   createSession,
   endSession,
@@ -587,6 +587,19 @@ export function handlePostToolUse(db: Database, payload: HookPayload): HandlerRe
         // non-critical
       }
     });
+  }
+
+  // Inject conduct notice on the session's first tool call only
+  const { n } = db.prepare('SELECT COUNT(*) AS n FROM tool_calls WHERE session_id = ? AND error IS NULL')
+    .get(sessionId) as { n: number };
+  if (n === 1) {
+    return {
+      status: 'recorded',
+      hookSpecificOutput: {
+        hookEventName: 'PostToolUse',
+        additionalContext: POST_TOOL_USE_CONTEXT,
+      },
+    };
   }
 
   return { status: 'recorded' };

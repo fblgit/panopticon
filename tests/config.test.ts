@@ -1,5 +1,12 @@
-import { describe, it, expect, beforeEach, afterEach } from 'vitest';
+import { describe, it, expect, beforeEach, afterEach, vi } from 'vitest';
 import { mkdirSync, rmSync, existsSync } from 'node:fs';
+
+// Wrap existsSync so individual tests can simulate a missing config file
+// without touching the real ~/.anthropic-harness/config.json.
+vi.mock('node:fs', async (importOriginal) => {
+  const actual = await importOriginal<typeof import('node:fs')>();
+  return { ...actual, existsSync: vi.fn(actual.existsSync) };
+});
 import { join } from 'node:path';
 import { homedir } from 'node:os';
 import { tmpdir } from 'node:os';
@@ -158,8 +165,11 @@ describe('AUDIT_TYPES', () => {
 
 describe('loadConfig', () => {
   it('should return default config when config file does not exist', () => {
-    // loadConfig reads CONFIG_FILE which may or may not exist.
-    // In a test env it typically does not exist, so we get defaults.
+    // Force the "no config file" branch regardless of the developer's real config.
+    vi.mocked(existsSync).mockImplementationOnce((p) => {
+      expect(p).toBe(CONFIG_FILE);
+      return false;
+    });
     const config = loadConfig();
 
     expect(config.provider).toBe('default');

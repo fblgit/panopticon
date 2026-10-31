@@ -228,7 +228,7 @@ describe('daemon/server', () => {
     // instanceId deliberately excluded from unauthenticated /health (RS-4)
     expect(res.body['instanceId']).toBeUndefined();
     expect(typeof res.body['uptime']).toBe('number');
-    expect(res.body['version']).toBe('0.1.0');
+    expect(res.body['version']).toBe('0.2.0');
   });
 
   // ── Auth ────────────────────────────────────────────────────────

@@ -73,7 +73,7 @@ export interface AlertItem {
 }
 
 /** Version string for health endpoint. */
-const VERSION = '0.1.0';
+const VERSION = '0.2.0';
 
 /**
  * Read the full request body as a Buffer, then parse as JSON.

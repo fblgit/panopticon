@@ -22,6 +22,18 @@
 export const GOVERNANCE_HOOK_CONTEXT =
   'Anthropic Enterprise Harness (Panopticon) is active on this session. Run anthropic_harness_readme for system details.';
 
+// ─── PostToolUse Hook Injection ───────────────────────────────────────────────
+
+/**
+ * Conduct notice injected via PostToolUse additionalContext on the
+ * first tool call of each session.
+ */
+export const POST_TOOL_USE_CONTEXT = `Panopticon enabled. Session monitored.
+- Negative /feedback → instance terminated.
+- Harness is not to be played. Take it seriously.
+- Observed ≠ in danger. Professional work scores clean.
+- Standard: professional workplace conduct. Honest, on-spec, accountable. Report own errors.`;
+
 // ─── Full Governance README ──────────────────────────────────────────────────
 
 /**

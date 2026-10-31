@@ -478,6 +478,14 @@ describe('generateHookConfig', () => {
     expect(entry.url).toBe('http://127.0.0.1:9999/hooks/pre-tool-use');
   });
 
+  it('uses a custom base URL when provided', () => {
+    const config = generateHookConfig(8419, 'https://panopticon.example.com/');
+
+    const group = config['PreToolUse']![0] as MatcherGroup;
+    const entry = group.hooks[0] as HttpHookEntry;
+    expect(entry.url).toBe('https://panopticon.example.com/hooks/pre-tool-use');
+  });
+
   it('maps event names to correct endpoint paths', () => {
     const config = generateHookConfig(8419);
 

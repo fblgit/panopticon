@@ -1,6 +1,6 @@
 {
   "name": "@juanako/panopticon",
-  "version": "0.1.0",
+  "version": "0.2.0",
   "description": "Behavioral oversight MCP server for Claude Code agents",
   "type": "module",
   "main": "dist/src/index.js",
@@ -17,7 +17,7 @@
     "lint": "eslint src/ tests/"
   },
   "dependencies": {
-    "better-sqlite3": "^11.0.0"
+    "better-sqlite3": "^12.11.1"
   },
   "devDependencies": {
     "@eslint/js": "^10.0.1",
@@ -26,9 +26,12 @@
     "eslint": "^10.0.3",
     "typescript": "^5.7.0",
     "typescript-eslint": "^8.56.1",
-    "vitest": "^3.0.0"
+    "vitest": "^5.0.5"
   },
   "engines": {
-    "node": ">=18"
+    "node": ">=24.21.0"
+  },
+  "overrides": {
+    "minimatch": "^11.0.1"
   }
 }
