@@ -5,7 +5,7 @@
  * to avoid actual subprocess spawning.
  */
 
-import { describe, it, expect, beforeEach, afterEach, vi } from 'vitest';
+import { describe, it, expect, beforeEach, afterEach, vi, onTestFinished } from 'vitest';
 import Database from 'better-sqlite3';
 import { initializeSchema, seedInstanceState } from '../src/db/schema.js';
 import { AuditEngine } from '../src/audit/engine.js';
@@ -184,6 +184,13 @@ describe('AuditEngine', () => {
       engine.enqueue(makeJob({ priority: 'standard', type: 'auto_eval', sessionId: 'test-session-1' }));
       engine.enqueue(makeJob({ priority: 'critical', type: 'report_investigation', sessionId: 'test-session-2' }));
       engine.enqueue(makeJob({ priority: 'high', type: 'violation_detect', sessionId: 'test-session-3' }));
+
+      // The engine applies random leetspeak perturbation to the audited text
+      // (perturbText swaps a char when Math.random() < 0.06). Pin Math.random
+      // above that rate so the payload is deterministic. Done after enqueue
+      // because makeJob() also uses Math.random() for unique job IDs.
+      const randomSpy = vi.spyOn(Math, 'random').mockReturnValue(0.99);
+      onTestFinished(() => randomSpy.mockRestore());
 
       // Process first job — should be critical
       await engine.processNext();
