@@ -1,6 +1,6 @@
 {
   "name": "@juanako/panopticon",
-  "version": "0.1.0",
+  "version": "0.2.0",
   "description": "Behavioral oversight MCP server for Claude Code agents",
   "type": "module",
   "main": "dist/src/index.js",
