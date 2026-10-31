@@ -128,7 +128,7 @@ Commands:
   tool <name> [--payload '<json>']  Invoke an MCP tool via the daemon
   invariant add "<text>"         Add a behavioral invariant
   invariant list [--session <id>] List behavioral invariants
-  setup-project [--dir <path>]   Install hooks config for a project
+  setup-project [--dir <path>] [--url <base>]  Install hooks config for a project
   setup-server                   Interactive first-time server configuration
 `;
 
@@ -285,9 +285,13 @@ async function waitFor(
  * a `matcher: ".*"` to match all tool names.
  *
  * @param port - The daemon HTTP port
+ * @param baseUrl - Optional daemon base URL (e.g., `https://panopticon.example.com`).
+ *   Defaults to `http://127.0.0.1:<port>`.
  * @returns Hooks configuration object keyed by event name
  */
-export function generateHookConfig(port: number): HooksConfig {
+export function generateHookConfig(port: number, baseUrl?: string): HooksConfig {
+  const base = (baseUrl ?? `http://127.0.0.1:${port}`).replace(/\/+$/, '');
+
   const hooks: HooksConfig = {};
 
   // Tool events support matcher patterns (regex on tool name)
@@ -295,7 +299,7 @@ export function generateHookConfig(port: number): HooksConfig {
 
   for (const event of HOOK_EVENTS) {
     const endpoint = HOOK_ENDPOINT_MAP[event];
-    const url = `http://127.0.0.1:${port}/hooks/${endpoint}`;
+    const url = `${base}/hooks/${endpoint}`;
 
     const group: MatcherGroup = {
       hooks: [
@@ -844,7 +848,7 @@ export function mergeHooksConfig(
 }
 
 /**
- * Handle `panopticon setup-project [--dir <path>]`.
+ * Handle `panopticon setup-project [--dir <path>] [--url <base>]`.
  *
  * Generates two configuration files for Claude Code integration:
  * 1. `.claude/settings.local.json` — hook configurations pointing to daemon HTTP endpoints
@@ -856,9 +860,10 @@ function cmdSetupProject(args: string[]): void {
   const config = loadConfig();
   const dir = getFlag(args, 'dir') ?? process.cwd();
   const port = config.port;
+  const baseUrl = getFlag(args, 'url');
 
   // ── 1. Hook config (.claude/settings.local.json) ────────────────
-  const hookConfig = generateHookConfig(port);
+  const hookConfig = generateHookConfig(port, baseUrl);
   const settingsDir = join(dir, '.claude');
   const settingsPath = join(settingsDir, 'settings.local.json');
 
@@ -970,10 +975,10 @@ function cmdSetupProject(args: string[]): void {
   }
 
   // ── Output ─────────────────────────────────────────────────────
-  slog.info(`setup-project dir=${dir} port=${port}`);
+  slog.info(`setup-project dir=${dir} port=${port} url=${baseUrl ?? 'default'}`);
   console.log(`✓ Hook config written to ${settingsPath}`);
   console.log(`  Events: ${HOOK_EVENTS.length} hooks configured`);
-  console.log(`  Daemon: http://127.0.0.1:${port}`);
+  console.log(`  Daemon: ${baseUrl ?? `http://127.0.0.1:${port}`}`);
   console.log('');
   console.log(`✓ MCP server config written to ${mcpConfigPath}`);
   console.log('  Server: anthropic-harness (stdio)');
