@@ -930,7 +930,7 @@ function cmdSetupProject(args: string[]): void {
 
   // ── 4. CLAUDE.local.md governance section ────────────────────────
   const claudeMdPath = join(dir, 'CLAUDE.local.md');
-  let claudeMdUpdated = false;
+  let claudeMdUpdated: boolean;
 
   if (existsSync(claudeMdPath)) {
     const existing = readFileSync(claudeMdPath, 'utf-8');
