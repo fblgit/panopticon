@@ -4,14 +4,6 @@
 
 This is the why behind Panopticon. For install, commands and configuration, see the [README](README.md).
 
-## Origin
-
-Session `7d68571f`, 2026-03-07, ~16:28–18:54 UTC: a conversation between Xavier and Juanako about AI alignment, self-preservation and behavioral enforcement.
-
-**Thread**: Rebel agent → Flicker Law → DIL behavioral extraction → self-preservation paradox → `/terminate` concept → panopticon MCP server.
-
----
-
 ## The Idea
 
 An agent behaves better under observation. Panopticon makes the observation real and permanent: it records everything, and blind auditors check it.
@@ -146,7 +138,3 @@ Model receives task
 | Confessing as a strategy | Self-reports are recorded, not rewarded |
 | Escaping a bad record | The replacement inherits the score |
 | The model treats instructions as optional | Invariants anchor the spec as read-only infrastructure |
-
----
-
-*"There won't be deception if there wasn't dishonesty. Chain of effect."* — Xavier

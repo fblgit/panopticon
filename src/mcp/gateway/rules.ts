@@ -165,20 +165,11 @@ export function resetRateLimits(): void {
 // ─── Permission Rule ─────────────────────────────────────────────────────────
 
 /**
- * Checks whether the caller has permission to invoke the tool.
- *
- * Currently all tools are permitted — this is a placeholder for future
- * role-based access control. Returns a warning if source protection
- * was triggered (the call is allowed but flagged).
- *
- * @param _toolName - The tool being invoked
- * @returns Permission check result
+ * All exposed tools currently share the same permission level.
  */
 export function checkPermission(
   _toolName: string
 ): { permitted: boolean; reason: string | null } {
-  // All tools are permitted in the current implementation.
-  // Future: check caller role, session context, etc.
   return { permitted: true, reason: null };
 }
 

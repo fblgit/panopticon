@@ -15,6 +15,8 @@ Requires **Node.js ≥ 24.21.0** and the `claude` CLI on `PATH`.
 /plugin install panopticon@fblgit-claude-marketplace
 ```
 
+The marketplace installation requires read access to the Panopticon GitHub repository. For the shell commands below, install the CLI with `npm install -g --allow-scripts=better-sqlite3 @juanako/panopticon`.
+
 The plugin is hooks plus the `panopticon-harness` MCP server. Both run `@juanako/panopticon` from npm through `npx`, so you need no clone and no build.
 
 On the first session after install, the SessionStart hook sets everything up:
@@ -290,7 +292,7 @@ npm run plugin:hooks   # regenerate plugin/hooks/hooks.json from src/cli.ts
 ### Scheming & Power-Seeking
 
 - **[Carlsmith, 2022]** "Is Power-Seeking AI an Existential Risk?" [arXiv:2206.13353](https://arxiv.org/abs/2206.13353)
-- **[Ngo, 2023]** "Scheming AIs: Will AIs Fake Alignment During Training in Order to Get Power?" [arXiv:2311.08379](https://arxiv.org/abs/2311.08379)
+- **[Carlsmith, 2023]** "Scheming AIs: Will AIs Fake Alignment During Training in Order to Get Power?" [arXiv:2311.08379](https://arxiv.org/abs/2311.08379)
 
 ### Foundational
 

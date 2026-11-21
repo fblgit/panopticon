@@ -16,6 +16,8 @@ As a plugin, inside Claude Code:
 /plugin install panopticon@fblgit-claude-marketplace
 ```
 
+The marketplace installation requires read access to the Panopticon GitHub repository. For the shell commands below, install the CLI with `npm install -g --allow-scripts=better-sqlite3 @juanako/panopticon`.
+
 Or without the plugin, per project:
 
 ```bash
