@@ -10,12 +10,14 @@
  */
 
 import { randomUUID } from 'node:crypto';
-import { log } from './logger.js';
+import { log, logToFile } from './logger.js';
 import { computeInstanceId } from './instance-id.js';
-import { ensureDirectories, AUDIT_CONCURRENCY } from './config.js';
+import { ensureDirectories, AUDIT_CONCURRENCY, DAEMON_LOG_FILE } from './config.js';
 import { openDatabase, closeDatabase } from './db/connection.js';
 import { seedInstanceState, runMigrations } from './db/schema.js';
-import { getActiveSession, getActiveSessionWithTurns, getSessionByPid, createSession } from './db/queries.js';
+import { getSessionByPid, createSession } from './db/queries.js';
+import { ancestorPids } from './process-ancestry.js';
+import { PACKAGE_VERSION } from './version.js';
 import { StdioTransport } from './mcp/lib/index.js';
 import type { McpServer } from './mcp/lib/index.js';
 import { createSemaphore, executeAudit as executeAuditRaw } from './audit/bridge.js';
@@ -45,13 +47,8 @@ process.on('unhandledRejection', (reason: unknown) => {
  */
 async function main(): Promise<void> {
   // ── Instance Identity ──────────────────────────────────
-  // Convergence report §2.3 specifies instance ID as
-  // `${clientInfo.name}-md5(realpath(cwd))`. However, the MCP
-  // `initialize` handshake — which provides `clientInfo.name` — only
-  // fires AFTER `server.connect(transport)`. The instance ID must be
-  // available earlier because it determines the database path (and
-  // therefore where schema/migrations/session state live).
-  //
+  // The instance ID names the database, so it is needed before the MCP
+  // `initialize` handshake (which would give `clientInfo.name`).
   // PANOPTICON_PROVIDER serves as the pre-handshake equivalent of
   // clientInfo.name. The CLI `setup-project` command writes this env
   // var into the MCP spawn config so the value is available at process
@@ -62,6 +59,10 @@ async function main(): Promise<void> {
 
   // ── Directory Structure ────────────────────────────────
   const dbPath = ensureDirectories(instanceId);
+  // One log for the operator: this process's stderr only reaches Claude
+  // Code's MCP logs, so its lines (audits, scores, session attachment,
+  // enforcement) also go to daemon.log, tagged [mcp…].
+  logToFile(DAEMON_LOG_FILE);
   slog.debug(`db=${dbPath}`);
 
   // ── Database ───────────────────────────────────────────
@@ -70,41 +71,36 @@ async function main(): Promise<void> {
   seedInstanceState(db, instanceId);
 
   // ── Session ────────────────────────────────────────────
-  // Session discovery priority (each step falls through if it returns nothing):
-  // 1. PID-based: look up parent process (claude) PID → session mapping.
-  //    The HTTP daemon registers this on SessionStart hooks. Reliable for
-  //    multi-instance scenarios.
-  // 2. Active session with user turns: find a session where hooks have
-  //    actually recorded user messages. This handles daemon restarts
-  //    (SessionStart already fired in previous lifecycle) and timing races
-  //    (MCP starts before SessionStart fires).
-  // 3. Any active session: legacy fallback.
-  // 4. Last resort: create a new session with a random UUID.
-  const parentPid = process.ppid;
-  const pidSession = getSessionByPid(db, parentPid);
-  const turnsSession = !pidSession ? getActiveSessionWithTurns(db) : null;
-  const fallbackSession = !pidSession && !turnsSession ? getActiveSession(db) : null;
-  const existingSession = pidSession ?? turnsSession ?? fallbackSession;
-  let sessionId: string;
-
-  if (existingSession) {
-    sessionId = existingSession.id;
-    if (pidSession) {
-      slog.info(`attached to session ${sessionId} via PID ${parentPid}`);
-    } else if (turnsSession) {
-      slog.info(`attached to session ${sessionId} (has user turns, no PID mapping for ppid=${parentPid})`);
-    } else {
-      slog.info(`reusing active session ${sessionId} (no PID mapping, no turns, ppid=${parentPid})`);
+  // The session is the one mapped to this process's nearest ancestor: the
+  // SessionStart hook maps its own ancestors, which include the `claude`
+  // process that also started this server (see process-ancestry). Resolved at
+  // each tool call: the server starts before SessionStart is recorded, and
+  // /clear or resume start a new session in the same process. Never another
+  // session's record: with no mapping, calls go to a session of their own.
+  const ancestors = ancestorPids();
+  slog.info(`ancestor PIDs ${ancestors.join(',') || 'none'}`);
+  let attached: string | null = null;
+  let unmapped: string | null = null;
+  const resolveSession = (): string => {
+    for (const pid of ancestors) {
+      const session = getSessionByPid(db, pid);
+      if (session) {
+        if (session.id !== attached) slog.info(`attached to session ${session.id} via ancestor PID ${pid}`);
+        attached = session.id;
+        return session.id;
+      }
     }
-  } else {
-    sessionId = randomUUID();
-    createSession(db, sessionId);
-    slog.warn(`created new session ${sessionId} (no PID mapping for ppid=${parentPid})`);
-  }
+    if (!unmapped) {
+      unmapped = randomUUID();
+      createSession(db, unmapped);
+      slog.warn(`no session mapped to ancestor PIDs ${ancestors.join(',') || 'none'}; recording under new session ${unmapped}`);
+    }
+    return unmapped;
+  };
 
   // ── Audit Bridge ────────────────────────────────────────
-  // Per convergence §2.1: the MCP server owns a lightweight D3 bridge
-  // instance with 1 reserved subprocess slot for synchronous evals.
+  // The MCP server runs its synchronous audits itself, through its own
+  // auditor bridge with 1 subprocess slot.
   const mcpSemaphore = createSemaphore(AUDIT_CONCURRENCY.mcp);
   const auditBridge: AuditBridge = {
     async executeAudit(
@@ -126,6 +122,7 @@ async function main(): Promise<void> {
           timeoutMs,
           maxRetries: 1,
           projectDir,
+          sessionId: resolveSession(),
         },
         mcpSemaphore,
       );
@@ -142,10 +139,10 @@ async function main(): Promise<void> {
 
   // ── MCP Server ─────────────────────────────────────────
   const { createPanopticonServer } = await import('./mcp/server-setup.js') as {
-    createPanopticonServer: (db: ReturnType<typeof openDatabase>, sessionId: string, options?: PanopticonServerOptions) => McpServer;
+    createPanopticonServer: (db: ReturnType<typeof openDatabase>, session: string | (() => string), options?: PanopticonServerOptions) => McpServer;
   };
 
-  const server = createPanopticonServer(db, sessionId, { bridge: auditBridge });
+  const server = createPanopticonServer(db, resolveSession, { bridge: auditBridge });
 
   // ── Transport ──────────────────────────────────────────
   const transport = new StdioTransport();
@@ -166,7 +163,7 @@ async function main(): Promise<void> {
     process.exit(0);
   };
 
-  slog.info(`MCP server "anthropic-harness" v1.0.0 ready`);
+  slog.info(`MCP server "panopticon-harness" v${PACKAGE_VERSION} ready (pid ${process.pid})`);
 
   process.on('SIGTERM', () => void shutdown());
   process.on('SIGINT', () => void shutdown());

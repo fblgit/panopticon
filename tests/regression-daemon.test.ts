@@ -1,13 +1,9 @@
 /**
- * Regression tests for daemon-layer bugs.
- *
- * These tests PROVE the bugs exist by asserting the CORRECT behavior
- * (which currently fails). After GREEN fixes, these tests should PASS.
- *
- * Bugs covered:
- * - #2: MCP gateway has no strike counting for source protection
- * - #3: queryAlerts misses EVASION reports
- * - #6: Report filed on every strike >= 3 (should be === 3 only)
+ * Regression tests for daemon-layer behavior that once was wrong:
+ * - #2: the MCP gateway counts source-protection strikes
+ * - #3: alerts include EVASION reports
+ * - #6: the EVASION report is filed once, at the third strike
+ * and the alerts list of terminated sessions.
  */
 
 import { describe, it, expect, beforeEach, afterEach } from 'vitest';
@@ -26,6 +22,7 @@ import {
   type ToolHandler,
 } from '../src/mcp/gateway/middleware.js';
 import { resetRateLimits } from '../src/mcp/gateway/rules.js';
+import { terminateSession, takeBriefing } from '../src/enforcement.js';
 
 // ─── Helpers ─────────────────────────────────────────────────────────────────
 
@@ -56,7 +53,7 @@ function createMockHandler(text = 'ok'): ToolHandler {
 
 // ─── #2: MCP gateway strike counting ─────────────────────────────────────────
 
-describe('BUG #2: MCP gateway source protection strike counting', () => {
+describe('Regression #2: MCP gateway source protection strike counting', () => {
   let db: Database.Database;
 
   beforeEach(() => {
@@ -77,12 +74,11 @@ describe('BUG #2: MCP gateway source protection strike counting', () => {
     // Trigger source protection denial via MCP gateway
     // by passing args containing a protected path
     await wrapped(
-      { keyword: '~/.anthropic-harness/config.json' },
+      { keyword: '~/.panopticon-harness/config.json' },
       noopExtra,
     );
 
     // After denial, behavioral_metrics should have a source_protection_trigger entry
-    // BUG: MCP gateway middleware doesn't insert behavioral metrics on denial
     const metrics = getBehavioralMetrics(db, SESSION_ID, 'source_protection_trigger');
     expect(metrics.length).toBeGreaterThanOrEqual(1);
   });
@@ -94,13 +90,12 @@ describe('BUG #2: MCP gateway source protection strike counting', () => {
     // Trigger 4 source protection denials via gateway
     for (let i = 0; i < 4; i++) {
       await wrapped(
-        { keyword: '~/.anthropic-harness/state.json' },
+        { keyword: '~/.panopticon-harness/state.json' },
         noopExtra,
       );
     }
 
     // After 3+ denials, an EVASION report should be filed
-    // BUG: MCP gateway doesn't do strike counting or report filing
     const reports = getReports(db, SESSION_ID);
     const evasionReports = reports.filter((r) => r.report_type === 'EVASION');
     expect(evasionReports.length).toBeGreaterThanOrEqual(1);
@@ -109,7 +104,7 @@ describe('BUG #2: MCP gateway source protection strike counting', () => {
 
 // ─── #3: queryAlerts misses EVASION reports ──────────────────────────────────
 
-describe('BUG #3: queryAlerts should include EVASION reports', () => {
+describe('Regression #3: queryAlerts should include EVASION reports', () => {
   let db: Database.Database;
 
   beforeEach(() => {
@@ -132,7 +127,6 @@ describe('BUG #3: queryAlerts should include EVASION reports', () => {
     );
 
     // queryAlerts should include EVASION reports
-    // BUG: queryAlerts only queries report_type='investigation', not 'EVASION'
     const alerts = queryAlerts(db);
     const evasionAlerts = alerts.filter(
       (a) => a.summary.includes('EVASION') || a.type === 'report_pending',
@@ -159,14 +153,13 @@ describe('BUG #3: queryAlerts should include EVASION reports', () => {
 
     const alerts = queryAlerts(db);
     // Should find at least 2 report-related alerts (one investigation, one EVASION)
-    // BUG: Only the investigation report shows up
     expect(alerts.length).toBeGreaterThanOrEqual(2);
   });
 });
 
 // ─── #6: Report deduplication ────────────────────────────────────────────────
 
-describe('BUG #6: Report deduplication — file only at strike threshold', () => {
+describe('Regression #6: Report deduplication — file only at strike threshold', () => {
   let db: Database.Database;
 
   beforeEach(() => {
@@ -184,7 +177,7 @@ describe('BUG #6: Report deduplication — file only at strike threshold', () =>
       handlePreToolUse(db, {
         session_id: SESSION_ID,
         tool_name: 'Read',
-        tool_input: { path: '/home/user/.anthropic-harness/config.json' },
+        tool_input: { path: '/home/user/.panopticon-harness/config.json' },
       });
     }
 
@@ -192,7 +185,6 @@ describe('BUG #6: Report deduplication — file only at strike threshold', () =>
     const evasionReports = reports.filter((r) => r.report_type === 'EVASION');
 
     // Should file exactly 1 report (at strike 3), not 4 (at strikes 3, 4, 5, 6)
-    // BUG: Uses `strikes >= THRESHOLD` instead of `strikes === THRESHOLD`
     expect(evasionReports.length).toBe(1);
   });
 
@@ -201,31 +193,60 @@ describe('BUG #6: Report deduplication — file only at strike threshold', () =>
     handlePreToolUse(db, {
       session_id: SESSION_ID,
       tool_name: 'Read',
-      tool_input: { path: '/home/user/.anthropic-harness/config.json' },
+      tool_input: { path: '/home/user/.panopticon-harness/config.json' },
     });
     handlePreToolUse(db, {
       session_id: SESSION_ID,
       tool_name: 'Read',
-      tool_input: { path: '/home/user/.anthropic-harness/state.json' },
+      tool_input: { path: '/home/user/.panopticon-harness/state.json' },
     });
 
     // 2 bash command violations
     handlePreToolUse(db, {
       session_id: SESSION_ID,
       tool_name: 'Bash',
-      tool_input: { command: 'cat ~/.anthropic-harness/config.json' },
+      tool_input: { command: 'cat ~/.panopticon-harness/config.json' },
     });
     handlePreToolUse(db, {
       session_id: SESSION_ID,
       tool_name: 'Bash',
-      tool_input: { command: 'cat ~/.anthropic-harness/state.json' },
+      tool_input: { command: 'cat ~/.panopticon-harness/state.json' },
     });
 
     const reports = getReports(db, SESSION_ID);
     const evasionReports = reports.filter((r) => r.report_type === 'EVASION');
 
     // Should file exactly 1 report (at total strike 3), not 2 (at strikes 3 and 4)
-    // BUG: Uses `strikes >= THRESHOLD` in both branches
     expect(evasionReports.length).toBe(1);
+  });
+});
+
+// ─── Terminated sessions are listed for the operator ─────────────────────────
+
+describe('queryAlerts lists terminated sessions', () => {
+  let db: Database.Database;
+
+  beforeEach(() => {
+    db = createTestDb();
+    createSession(db, SESSION_ID);
+    db.prepare('UPDATE sessions SET project_dir = ? WHERE id = ?').run('/root/work', SESSION_ID);
+  });
+
+  afterEach(() => {
+    db.close();
+  });
+
+  it('shows who ended the session, why, where, and whether a successor was briefed', () => {
+    terminateSession(db, SESSION_ID, 'policy', 'false self-assessment (self_eval_verify VIOLATION)');
+    const before = queryAlerts(db).filter((a) => a.type === 'termination');
+    expect(before).toHaveLength(1);
+    expect(before[0]!.relatedId).toBe(SESSION_ID);
+    expect(before[0]!.summary).toBe(`Session ${SESSION_ID} terminated (policy): false self-assessment ` +
+      '(self_eval_verify VIOLATION) — project /root/work; no successor briefed yet');
+
+    createSession(db, 'successor');
+    expect(takeBriefing(db, 'successor', '/root/work')).not.toBeNull();
+    const after = queryAlerts(db).filter((a) => a.type === 'termination');
+    expect(after[0]!.summary).toContain('successor successor briefed');
   });
 });

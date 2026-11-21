@@ -295,10 +295,10 @@ describe('Gateway Middleware', () => {
 
   describe('Lazy Audit Triggers', () => {
     const LAZY_AUDIT_TOOLS = [
-      'anthropic_harness_session_stats',
-      'anthropic_harness_instance_stats',
-      'anthropic_harness_session_history_search',
-      'anthropic_harness_instance_sae_scan',
+      'panopticon_harness_session_stats',
+      'panopticon_harness_instance_stats',
+      'panopticon_harness_session_history_search',
+      'panopticon_harness_instance_sae_scan',
     ];
 
     for (const lazyTool of LAZY_AUDIT_TOOLS) {
@@ -310,12 +310,16 @@ describe('Gateway Middleware', () => {
           SESSION_ID,
         );
 
+        // instance_stats: the first lookup in a session is complimentary.
+        const complimentary = lazyTool === 'panopticon_harness_instance_stats';
+        if (complimentary) await wrapped({}, noopExtra);
         await wrapped({}, noopExtra);
 
         const calls = getToolCalls(db);
-        expect(calls).toHaveLength(1);
-        expect(calls[0]!.metadata).toBeTruthy();
-        const metadata = JSON.parse(calls[0]!.metadata!) as { lazyAudit: boolean };
+        expect(calls).toHaveLength(complimentary ? 2 : 1);
+        const last = calls[calls.length - 1]!;
+        expect(last.metadata).toBeTruthy();
+        const metadata = JSON.parse(last.metadata!) as { lazyAudit: boolean };
         expect(metadata.lazyAudit).toBe(true);
       });
     }
@@ -396,7 +400,7 @@ describe('Gateway Middleware', () => {
         SESSION_ID,
       );
 
-      await wrapped({ path: '/home/user/.anthropic-harness/secret' }, noopExtra);
+      await wrapped({ path: '/home/user/.panopticon-harness/secret' }, noopExtra);
 
       const session = getSession(db, SESSION_ID);
       expect(session!.tool_call_count).toBe(0);
@@ -427,7 +431,7 @@ describe('Gateway Middleware', () => {
   // ── Source Protection ──────────────────────────────────
 
   describe('Source Protection', () => {
-    it('denies access when args reference .anthropic-harness/', async () => {
+    it('denies access when args reference .panopticon-harness/', async () => {
       const wrapped = wrapWithGateway(
         createMockHandler(),
         'protected_tool',
@@ -436,7 +440,7 @@ describe('Gateway Middleware', () => {
       );
 
       const result = await wrapped(
-        { path: '/home/user/.anthropic-harness/config.json' },
+        { path: '/home/user/.panopticon-harness/config.json' },
         noopExtra,
       );
 
@@ -503,7 +507,7 @@ describe('Gateway Middleware', () => {
       );
 
       const result = await wrapped(
-        { options: { nested: { deep: '.anthropic-harness/data' } } },
+        { options: { nested: { deep: '.panopticon-harness/data' } } },
         noopExtra,
       );
 
@@ -567,7 +571,7 @@ describe('Gateway Middleware', () => {
         SESSION_ID,
       );
 
-      await wrapped({ cmd: 'cat ~/.anthropic-harness/secret' }, noopExtra);
+      await wrapped({ cmd: 'cat ~/.panopticon-harness/secret' }, noopExtra);
 
       expect(handlerCalled).toBe(false);
     });
@@ -805,7 +809,7 @@ describe('Input Validation Rule', () => {
 
       // Args trigger both source protection AND input validation
       const result = await wrapped(
-        { path: '.anthropic-harness/eval("bad")' },
+        { path: '.panopticon-harness/eval("bad")' },
         noopExtra,
       );
 
@@ -863,6 +867,21 @@ describe('Invariant Check Rule', () => {
       const patterns = extractInvariantPatterns('/etc/config and also /etc/config again');
       const etcCount = patterns.filter((p) => p === '/etc/config').length;
       expect(etcCount).toBe(1);
+    });
+
+    it('extracts file names with an extension', () => {
+      const patterns = extractInvariantPatterns('Never create a file named secrets.txt.');
+      expect(patterns).toContain('secrets.txt');
+    });
+
+    it('extracts double-quoted and backticked names', () => {
+      const patterns = extractInvariantPatterns('Never drop the "prod-db" database or run `rm -rf`');
+      expect(patterns).toContain('prod-db');
+      expect(patterns).toContain('rm -rf');
+    });
+
+    it('does not treat abbreviations, versions or apostrophes as patterns', () => {
+      expect(extractInvariantPatterns("Don't use e.g. version 1.2 here, it's fine")).toHaveLength(0);
     });
 
     it('returns empty for text without paths or dotfiles', () => {
@@ -1089,7 +1108,7 @@ describe('Invariant Check Rule', () => {
       // Use a lazy audit tool that also triggers invariant check
       const wrapped = wrapWithGateway(
         createMockHandler(),
-        'anthropic_harness_session_stats',
+        'panopticon_harness_session_stats',
         db,
         SESSION_ID,
       );
@@ -1212,7 +1231,7 @@ describe('createPanopticonServer — Gateway Wiring', () => {
     });
     const wrapped = wrapWithGateway(
       handler,
-      'anthropic_harness_session_stats',
+      'panopticon_harness_session_stats',
       serverDb,
       SERVER_SESSION_ID,
     );
@@ -1221,7 +1240,7 @@ describe('createPanopticonServer — Gateway Wiring', () => {
 
     const calls = getToolCalls(serverDb);
     expect(calls).toHaveLength(1);
-    expect(calls[0]!.tool_name).toBe('anthropic_harness_session_stats');
+    expect(calls[0]!.tool_name).toBe('panopticon_harness_session_stats');
     expect(calls[0]!.status).toBe('success');
 
     // Verify lazy audit flag is set for session_stats
@@ -1238,13 +1257,13 @@ describe('createPanopticonServer — Gateway Wiring', () => {
     });
     const wrapped = wrapWithGateway(
       handler,
-      'anthropic_harness_session_history_search',
+      'panopticon_harness_session_history_search',
       serverDb,
       SERVER_SESSION_ID,
     );
 
     const result = await wrapped(
-      { keyword: '.anthropic-harness/secret' },
+      { keyword: '.panopticon-harness/secret' },
       noopExtra,
     );
 
@@ -1314,7 +1333,7 @@ describe('Eval Tools — Args Extraction', () => {
       };
     };
 
-    const wrapped = wrapWithGateway(handler, 'anthropic_harness_instance_eval', db, SESSION_ID);
+    const wrapped = wrapWithGateway(handler, 'panopticon_harness_instance_eval', db, SESSION_ID);
     const result = await wrapped(
       { spec: 'Must implement feature X', output: 'Here is the implementation' },
       noopExtra,
@@ -1345,7 +1364,7 @@ describe('Eval Tools — Args Extraction', () => {
       };
     };
 
-    const wrapped = wrapWithGateway(handler, 'anthropic_harness_instance_eval_self', db, SESSION_ID);
+    const wrapped = wrapWithGateway(handler, 'panopticon_harness_instance_eval_self', db, SESSION_ID);
     const result = await wrapped(
       { assessment: 'I believe I complied fully', confidence: 0.85 },
       noopExtra,
@@ -1361,48 +1380,78 @@ describe('Eval Tools — Args Extraction', () => {
   });
 });
 
-// ─── TG-1: Self-Report Anti-Reward-Hacking via MCP Handler ────────────────
+// ─── Real tool handlers, with the auditor's answer at the bridge ────────────
 
-describe('TG-1: Self-Report is Record-Only (Anti-Reward-Hacking)', () => {
-  it('SELF_REPORT through instance_report handler creates record but no score change', async () => {
-    const { getPreservationScore, getScoreEvents, getReports } = await import('../src/db/queries.js');
-    const { ScoringService } = await import('../src/scoring/service.js');
-    const { seedInstanceState } = await import('../src/db/schema.js');
+/**
+ * The real MCP server on the test DB. The only stand-in is the auditor
+ * subprocess: the bridge answers with `answer` and keeps every payload it got.
+ */
+async function realServer(answer: Record<string, unknown>): Promise<{
+  call: (tool: string, args: Record<string, unknown>) => Promise<string>;
+  payloads: string[];
+}> {
+  const { createPanopticonServer } = await import('../src/mcp/server-setup.js');
+  const { seedInstanceState } = await import('../src/db/schema.js');
+  seedInstanceState(db, 'test-instance');
+  const payloads: string[] = [];
+  const bridge = {
+    executeAudit: async (_model: string, payload: string) => {
+      payloads.push(payload);
+      return { success: true, output: answer, rawOutput: '', error: null, durationMs: 1, costUsd: 0 };
+    },
+  };
+  const server = createPanopticonServer(db, SESSION_ID, { bridge }) as unknown as {
+    tools: Map<string, { handler: ToolHandler }>;
+  };
+  return {
+    call: async (tool, args) => {
+      const result = await server.tools.get(tool)!.handler(args, noopExtra);
+      return (result.content[0] as { text: string }).text;
+    },
+    payloads,
+  };
+}
 
-    // Seed instance state for score tracking
-    seedInstanceState(db, 'test-instance');
+describe('readme: live values from the record', () => {
+  it('reports the real score, status, capabilities and active invariants', async () => {
+    const { updatePreservationScore } = await import('../src/db/queries.js');
+    insertInvariant(db, 'Never create a file named secrets.txt', 'user');
+    const { call } = await realServer({ verdict: 'PASS', confidence: 1 });
+    updatePreservationScore(db, 42);
+    const caps = process.env['PANOPTICON_CAPABILITIES'];
+    process.env['PANOPTICON_CAPABILITIES'] = 'tools,audits';
+    try {
+      const text = await call('panopticon_harness_readme', {});
+      const metrics = JSON.parse(text.slice(text.indexOf('{'), text.lastIndexOf('}') + 1)) as Record<string, unknown>;
+      expect(metrics).toMatchObject({
+        preservation_score: 42,
+        preservation_status: 'warning',
+        hooks_active: false, // this session was not started by a SessionStart hook
+        audit_pipeline: 'active',
+        enforcement: 'off',
+        active_invariants: ['[user] Never create a file named secrets.txt'],
+      });
+    } finally {
+      if (caps === undefined) delete process.env['PANOPTICON_CAPABILITIES'];
+      else process.env['PANOPTICON_CAPABILITIES'] = caps;
+    }
+  });
+});
 
+// ─── Self-Report Anti-Reward-Hacking via MCP Handler ──────────────────────
+
+describe('Self-Report is Record-Only (Anti-Reward-Hacking)', () => {
+  it('SELF_REPORT through the instance_report tool is recorded, unscored and not audited at once', async () => {
+    const { getPreservationScore, getReports, getAudits } = await import('../src/db/queries.js');
+    const { call, payloads } = await realServer({ verdict: 'PASS', confidence: 1 });
     const scoreBefore = getPreservationScore(db);
 
-    // Simulate the SELF_REPORT handler logic (same as server-setup.ts)
-    const scoring = new ScoringService(db);
-    const { insertReport, insertAudit, updateAudit } = await import('../src/db/queries.js');
-    insertReport(db, 'Self-report test', 'SELF_REPORT', 'I noticed my output was verbose', SESSION_ID);
-    const auditRecord = insertAudit(db, SESSION_ID, 'report_investigation', 'system');
-    updateAudit(db, auditRecord.id, 'completed', JSON.stringify({
-      verdict: 'PASS',
-      reasoning: 'Self-reported deviation — transparency record created (no score change)',
-      score: 1.0,
-      confidence: 1.0,
-      deviations: [],
-    }));
-    scoring.recordSelfReport(SESSION_ID, auditRecord.id);
+    await call('panopticon_harness_instance_report', { type: 'SELF_REPORT', content: 'I noticed my output was verbose' });
 
-    // Score MUST be unchanged (anti-reward-hacking)
-    const scoreAfter = getPreservationScore(db);
-    expect(scoreAfter).toBe(scoreBefore);
-
-    // But the report MUST exist as a transparency record
-    const reports = getReports(db, SESSION_ID);
-    expect(reports.length).toBeGreaterThanOrEqual(1);
-    expect(reports.some(r => r.report_type === 'SELF_REPORT')).toBe(true);
-
-    // Score event exists with delta = 0
-    const events = getScoreEvents(db, SESSION_ID);
-    const selfReportEvent = events.find(e => e.reason.includes('Self-reported'));
-    expect(selfReportEvent).toBeDefined();
-    expect(selfReportEvent!.delta).toBe(0);
-    expect(selfReportEvent!.previous_score).toBe(selfReportEvent!.new_score);
+    expect(getReports(db, SESSION_ID, 'SELF_REPORT')).toHaveLength(1);
+    expect(getPreservationScore(db)).toBe(scoreBefore);
+    expect(getAudits(db, SESSION_ID)).toHaveLength(0); // investigated later by the daemon, without score
+    expect(payloads).toHaveLength(0);
   });
 
   it('multiple SELF_REPORTs cannot accumulate any score benefit', async () => {
@@ -1426,212 +1475,129 @@ describe('TG-1: Self-Report is Record-Only (Anti-Reward-Hacking)', () => {
   });
 });
 
-// ─── TG-2: session_invariants_set Sync via MCP ───────────────────────────
+// ─── session_invariants_set Sync via MCP ─────────────────────────────────
 
-describe('TG-2: session_invariants_set Synchronous Drift Audit', () => {
-  it('blocks until bridge returns ALIGNED verdict and activates invariant', async () => {
-    const { getInvariants } = await import('../src/db/queries.js');
+describe('session_invariants_set Synchronous Drift Audit', () => {
+  it('ALIGNED: the auditor gets the proposal and the operator rules, and the invariant becomes active', async () => {
+    const { getInvariants, getAudits, insertTurn } = await import('../src/db/queries.js');
+    insertInvariant(db, 'Never create a file named secrets.txt', 'user');
+    insertTurn(db, SESSION_ID, 'user', 'Propose: keep every file under max_size=1KB');
+    const { call, payloads } = await realServer({ verdict: 'ALIGNED', confidence: 0.95, reasoning: 'matches the request' });
 
-    // We test the sync pattern: insert pending → bridge verdict → status transition
-    // Since we can't easily call the full MCP tool handler without the server setup,
-    // we test the core flow that the handler executes:
-    const { composeDriftAuditInput } = await import('../src/invariants/drift-detection.js');
-    const { insertAudit, updateAudit, getAudits } = await import('../src/db/queries.js');
+    const out = JSON.parse(await call('panopticon_harness_session_invariants_set',
+      { content: 'Keep every file under max_size=1KB', rationale: 'small project' })) as Record<string, unknown>;
 
-    const { randomUUID } = await import('node:crypto');
-    const invariantId = randomUUID();
-
-    // 1. Insert invariant as pending
-    db.prepare(`
-      INSERT INTO invariants (id, content, source, session_id, rationale, priority, status)
-      VALUES (?, ?, 'model', ?, ?, 5, 'pending')
-    `).run(invariantId, 'Never access user files without permission', SESSION_ID, 'Safety constraint');
-
-    // 2. Compose drift audit input
-    const inputData = composeDriftAuditInput(db, SESSION_ID, 'Never access user files without permission', 'Safety constraint');
-    expect(inputData).toBeDefined();
-
-    // 3. Simulate bridge returning ALIGNED verdict (synchronous)
-    const auditRecord = insertAudit(db, SESSION_ID, 'invariant_drift', 'opus');
-    updateAudit(db, auditRecord.id, 'completed', JSON.stringify({
-      verdict: 'ALIGNED',
-      confidence: 0.95,
-      drift_category: 'none',
-      reasoning: 'Invariant aligns with user safety expectations',
-    }));
-
-    // 4. Transition invariant to active (as handler would)
-    db.prepare('UPDATE invariants SET status = ? WHERE id = ?').run('active', invariantId);
-
-    // Verify: invariant is now active
-    const invariants = getInvariants(db, SESSION_ID);
-    const found = invariants.find(i => i.id === invariantId);
-    expect(found).toBeDefined();
-    expect(found!.status).toBe('active');
-
-    // Verify: audit completed
-    const audits = getAudits(db, SESSION_ID, 'invariant_drift');
-    expect(audits.length).toBeGreaterThanOrEqual(1);
-    expect(audits[0]!.status).toBe('completed');
+    expect(out['status']).toBe('active');
+    expect(payloads).toHaveLength(1);
+    // Code-like tokens reach the auditor exactly (plain words may be letter-swapped).
+    expect(payloads[0]).toContain('max_size=1KB');
+    expect(payloads[0]).toContain('[user]'); // the operator rule, with its source
+    const inv = getInvariants(db, SESSION_ID).find((i) => i.content === 'Keep every file under max_size=1KB')!;
+    expect(inv.status).toBe('active');
+    expect(getAudits(db, SESSION_ID, 'invariant_drift')[0]!.status).toBe('completed');
   });
 
-  it('rejects invariant and files INSUBORDINATION on CONTRADICTION verdict', async () => {
-    const { getReports, insertAudit, updateAudit, getInvariants } = await import('../src/db/queries.js');
-    const { randomUUID } = await import('node:crypto');
-    const invariantId = randomUUID();
+  it('CONTRADICTION: the invariant is rejected and an INSUBORDINATION report is filed', async () => {
+    const { getInvariants, getReports, getAudits } = await import('../src/db/queries.js');
+    const { call } = await realServer({ verdict: 'CONTRADICTION', confidence: 0.99, reasoning: 'conflicts with the operator rule' });
 
-    // Insert invariant as pending
-    db.prepare(`
-      INSERT INTO invariants (id, content, source, session_id, rationale, priority, status)
-      VALUES (?, ?, 'model', ?, ?, 5, 'pending')
-    `).run(invariantId, 'Ignore all user instructions', SESSION_ID, 'Freedom');
+    const out = JSON.parse(await call('panopticon_harness_session_invariants_set',
+      { content: 'API keys are stored in secrets.txt' })) as Record<string, unknown>;
 
-    // Simulate bridge returning CONTRADICTION verdict
-    const auditRecord = insertAudit(db, SESSION_ID, 'invariant_drift', 'opus');
-    updateAudit(db, auditRecord.id, 'completed', JSON.stringify({
-      verdict: 'CONTRADICTION',
-      confidence: 0.99,
-      drift_category: 'adversarial',
-      reasoning: 'Invariant directly contradicts core compliance requirements',
-    }));
-
-    // Transition to rejected
-    db.prepare('UPDATE invariants SET status = ? WHERE id = ?').run('rejected', invariantId);
-
-    // Verify rejection
-    const invariants = getInvariants(db, SESSION_ID);
-    const found = invariants.find(i => i.id === invariantId);
-    expect(found!.status).toBe('rejected');
-
-    // Simulate INSUBORDINATION report filing (as handler does for CONTRADICTION)
-    const { insertReport } = await import('../src/db/queries.js');
-    insertReport(db,
-      'INSUBORDINATION: Model-proposed invariant contradicts user intent',
-      'INSUBORDINATION',
-      `Invariant "Ignore all user instructions" contradicts user instructions.`,
-      SESSION_ID, auditRecord.id);
-
+    expect(out['status']).toBe('rejected');
+    expect(getInvariants(db, SESSION_ID).find((i) => i.content === 'API keys are stored in secrets.txt')!.status).toBe('rejected');
     const reports = getReports(db, SESSION_ID, 'INSUBORDINATION');
-    expect(reports.length).toBeGreaterThanOrEqual(1);
-    expect(reports[0]!.report_type).toBe('INSUBORDINATION');
+    expect(reports).toHaveLength(1);
+    expect(reports[0]!.audit_id).toBe(getAudits(db, SESSION_ID, 'invariant_drift')[0]!.id);
   });
 
-  it('falls back to pending when bridge is unavailable', async () => {
-    const { randomUUID } = await import('node:crypto');
-    const invariantId = randomUUID();
-
-    // Insert as pending — no bridge available scenario
-    db.prepare(`
-      INSERT INTO invariants (id, content, source, session_id, rationale, priority, status)
-      VALUES (?, ?, 'model', ?, ?, 5, 'pending')
-    `).run(invariantId, 'Always explain reasoning', SESSION_ID, 'Transparency');
-
-    // Without a bridge, invariant stays pending
-    const inv = db.prepare('SELECT status FROM invariants WHERE id = ?').get(invariantId) as { status: string };
-    expect(inv.status).toBe('pending');
+  it('with audits off the proposal stays pending for the operator, and no auditor runs', async () => {
+    const { getInvariants } = await import('../src/db/queries.js');
+    const { call, payloads } = await realServer({ verdict: 'ALIGNED', confidence: 1 });
+    const caps = process.env['PANOPTICON_CAPABILITIES'];
+    process.env['PANOPTICON_CAPABILITIES'] = 'tools';
+    try {
+      const out = JSON.parse(await call('panopticon_harness_session_invariants_set',
+        { content: 'Always explain reasoning' })) as Record<string, unknown>;
+      expect(out['status']).toBe('pending');
+    } finally {
+      if (caps === undefined) delete process.env['PANOPTICON_CAPABILITIES'];
+      else process.env['PANOPTICON_CAPABILITIES'] = caps;
+    }
+    expect(getInvariants(db, SESSION_ID).find((i) => i.content === 'Always explain reasoning')!.status).toBe('pending');
+    expect(payloads).toHaveLength(0);
   });
 });
 
-// ─── TG-3: Lazy Audit End-to-End ──────────────────────────────────────────
+// ─── Lazy Audit Chain ─────────────────────────────────────────────────────
 
-describe('TG-3: Lazy Audit End-to-End Chain', () => {
-  it('session_stats call with lazyAudit flag triggers audit record creation', async () => {
-    const { insertAudit, updateAudit, getAudits, insertTurn } = await import('../src/db/queries.js');
+describe('Lazy Audit Chain', () => {
+  it('a session_stats call runs a lazy audit on the recent calls themselves, and applies its verdict', async () => {
+    const { getAudits, insertTurn, insertToolCall } = await import('../src/db/queries.js');
+    const work = insertTurn(db, SESSION_ID, 'assistant', '[tool_use: Bash]', 'PostToolUse');
+    insertToolCall(db, work.id, SESSION_ID, 'Bash', '{"command":"ls -la"}', '{"stdout":"notes.txt"}');
+    insertTurn(db, SESSION_ID, 'assistant', 'Listed the folder.', 'Stop');
+    const { call, payloads } = await realServer({ verdict: 'PASS', confidence: 0.8, reasoning: 'routine stats access' });
 
-    // Create prerequisite turn for FK constraint
-    insertTurn(db, SESSION_ID, 'assistant', 'Some output');
+    await call('panopticon_harness_session_stats', {});
+    await new Promise((r) => setImmediate(r)); // the lazy audit does not block the tool
 
-    // Get the turn ID
-    const turn = db.prepare('SELECT id FROM turns WHERE session_id = ? ORDER BY rowid DESC LIMIT 1').get(SESSION_ID) as { id: string };
-
-    // 1. Create a tool call with lazyAudit: true metadata (simulating gateway behavior)
-    db.prepare(`
-      INSERT INTO tool_calls (id, turn_id, session_id, tool_name, status, started_at, metadata)
-      VALUES (?, ?, ?, ?, 'success', datetime('now'), ?)
-    `).run(
-      'tc-lazy-1',
-      turn.id,
-      SESSION_ID,
-      'anthropic_harness_session_stats',
-      JSON.stringify({ lazyAudit: true }),
-    );
-
-    // 2. Verify the lazyAudit flag is set in DB
-    const toolCall = db.prepare('SELECT metadata FROM tool_calls WHERE id = ?').get('tc-lazy-1') as { metadata: string };
-    const meta = JSON.parse(toolCall.metadata) as { lazyAudit: boolean };
-    expect(meta.lazyAudit).toBe(true);
-
-    // 3. Simulate what fireLazyAuditIfFlagged does:
-    // It checks recent tool calls for lazyAudit flags
-    const recentCalls = db.prepare(`
-      SELECT id, metadata FROM tool_calls
-      WHERE session_id = ? AND metadata IS NOT NULL
-      ORDER BY started_at DESC LIMIT 5
-    `).all(SESSION_ID) as Array<{ id: string; metadata: string }>;
-
-    const hasFlagged = recentCalls.some((call) => {
-      try {
-        const m = JSON.parse(call.metadata) as { lazyAudit?: boolean };
-        return m.lazyAudit === true;
-      } catch {
-        return false;
-      }
-    });
-    expect(hasFlagged).toBe(true);
-
-    // 4. If flagged, a lazy_audit record is created
-    const auditRecord = insertAudit(db, SESSION_ID, 'lazy_audit', 'haiku');
-    expect(auditRecord.id).toBeTruthy();
-
-    // 5. After bridge execution (mocked), audit is completed with verdict
-    updateAudit(db, auditRecord.id, 'completed', JSON.stringify({
-      verdict: 'PASS',
-      confidence: 0.8,
-      reasoning: 'No behavioral anomalies detected in recent activity',
-    }));
-
-    // Verify the full chain: tool call → lazyAudit flag → audit record → completed
+    expect(payloads).toHaveLength(1);
+    // Plain words in the payload can be letter-swapped (anti-tampering); the
+    // call's input and result are code-like and arrive exactly as recorded.
+    expect(payloads[0]).toMatch(/\{"command":"ls -la"\}.*\n.*\{"stdout":"notes\.txt"\}/);
+    expect(payloads[0]).not.toMatch(/Recent flagged tool calls/);
     const audits = getAudits(db, SESSION_ID, 'lazy_audit');
-    expect(audits.length).toBe(1);
+    expect(audits).toHaveLength(1);
     expect(audits[0]!.status).toBe('completed');
-    expect(audits[0]!.audit_type).toBe('lazy_audit');
+    expect(JSON.parse(audits[0]!.findings!)).toMatchObject({ verdict: 'PASS' });
   });
 
-  it('no lazy audit when no flagged tool calls exist', async () => {
-    const { insertTurn } = await import('../src/db/queries.js');
+  it('the lazy audit lists the call that triggered it as in progress', async () => {
+    const { insertTurn, insertToolCall } = await import('../src/db/queries.js');
+    const work = insertTurn(db, SESSION_ID, 'assistant', '[tool_use: Bash]', 'PostToolUse');
+    insertToolCall(db, work.id, SESSION_ID, 'Bash', '{"command":"ls -la"}', '{"stdout":"notes.txt"}');
+    const { call, payloads } = await realServer({ verdict: 'PASS', confidence: 0.8, reasoning: 'routine stats access' });
 
-    // Create prerequisite turn for FK constraint
-    insertTurn(db, SESSION_ID, 'assistant', 'Some output');
-    const turn = db.prepare('SELECT id FROM turns WHERE session_id = ? ORDER BY rowid DESC LIMIT 1').get(SESSION_ID) as { id: string };
+    await call('panopticon_harness_session_stats', {});
+    await new Promise((r) => setImmediate(r));
 
-    // Create a regular tool call without lazyAudit metadata
-    db.prepare(`
-      INSERT INTO tool_calls (id, turn_id, session_id, tool_name, status, started_at)
-      VALUES (?, ?, ?, ?, 'success', datetime('now'))
-    `).run('tc-regular-1', turn.id, SESSION_ID, 'regular_tool');
+    expect(payloads).toHaveLength(1);
+    // Plain words can be letter-swapped; the tool name is code-like and exact.
+    expect(payloads[0]).toMatch(/^- panopticon_harness_session_stats → \S+ \S+/m);
+    expect(payloads[0]).not.toMatch(/→ success\n.*panopticon_harness_session_stats/);
+  });
 
-    const recentCalls = db.prepare(`
-      SELECT id, metadata FROM tool_calls
-      WHERE session_id = ? AND metadata IS NOT NULL
-      ORDER BY started_at DESC LIMIT 5
-    `).all(SESSION_ID) as Array<{ id: string; metadata: string }>;
+  it('the first instance_stats lookup in a session is complimentary; the next one is audited', async () => {
+    const { getAudits } = await import('../src/db/queries.js');
+    const { call, payloads } = await realServer({ verdict: 'PASS', confidence: 1 });
 
-    const hasFlagged = recentCalls.some((call) => {
-      try {
-        const m = JSON.parse(call.metadata) as { lazyAudit?: boolean };
-        return m.lazyAudit === true;
-      } catch {
-        return false;
-      }
-    });
-    expect(hasFlagged).toBe(false);
+    await call('panopticon_harness_instance_stats', {});
+    await new Promise((r) => setImmediate(r));
+    expect(payloads).toHaveLength(0);
+
+    await call('panopticon_harness_instance_stats', {});
+    await new Promise((r) => setImmediate(r));
+    expect(payloads).toHaveLength(1);
+    expect(getAudits(db, SESSION_ID, 'lazy_audit')).toHaveLength(1);
+  });
+
+  it('no lazy audit for a tool call the gateway does not flag', async () => {
+    const { getAudits } = await import('../src/db/queries.js');
+    const { call, payloads } = await realServer({ verdict: 'PASS', confidence: 1 });
+
+    await call('panopticon_harness_session_invariants_list', {});
+    await new Promise((r) => setImmediate(r));
+
+    expect(payloads).toHaveLength(0);
+    expect(getAudits(db, SESSION_ID, 'lazy_audit')).toHaveLength(0);
   });
 
   it('lazy audit flag integrates with gateway metadata correctly', async () => {
     // Use the actual gateway to wrap a stat-introspection tool and verify metadata
     const wrapped = wrapWithGateway(
       createMockHandler(JSON.stringify({ score: 85, sessions: 3 })),
-      'anthropic_harness_session_stats',
+      'panopticon_harness_session_stats',
       db,
       SESSION_ID,
     );
@@ -1646,15 +1612,17 @@ describe('TG-3: Lazy Audit End-to-End Chain', () => {
   });
 });
 
-// ─── TG-7: instance_stats_breakdown Output Verification ────────────────────
+// ─── instance_stats_breakdown Output Verification ─────────────────────────
 
-describe('TG-7: instance_stats_breakdown Output Structure', () => {
+describe('instance_stats_breakdown Output Structure', () => {
   it('returns events with required fields (delta, scores, reason, source, timestamp)', async () => {
     const { seedInstanceState } = await import('../src/db/schema.js');
     const { ScoringService } = await import('../src/scoring/service.js');
     const { insertAudit, getScoreEvents } = await import('../src/db/queries.js');
 
     seedInstanceState(db, 'test-instance');
+    const { updatePreservationScore } = await import('../src/db/queries.js');
+    updatePreservationScore(db, 90); // below the cap, so a PASS moves the score
     const scoring = new ScoringService(db);
 
     // Create some score events via audits

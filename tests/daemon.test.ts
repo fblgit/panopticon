@@ -31,7 +31,7 @@ import {
   getBehavioralMetrics,
 } from '../src/db/queries.js';
 import type BetterSqlite3 from 'better-sqlite3';
-import { existsSync, mkdirSync, unlinkSync } from 'node:fs';
+import { existsSync, mkdirSync, readFileSync, unlinkSync } from 'node:fs';
 import { join } from 'node:path';
 import { tmpdir } from 'node:os';
 import { randomUUID } from 'node:crypto';
@@ -228,7 +228,9 @@ describe('daemon/server', () => {
     // instanceId deliberately excluded from unauthenticated /health (RS-4)
     expect(res.body['instanceId']).toBeUndefined();
     expect(typeof res.body['uptime']).toBe('number');
-    expect(res.body['version']).toBe('0.2.0');
+    expect(res.body['version']).toBe(
+      (JSON.parse(readFileSync(new URL('../package.json', import.meta.url), 'utf-8')) as { version: string }).version,
+    );
   });
 
   // ── Auth ────────────────────────────────────────────────────────
@@ -302,7 +304,7 @@ describe('daemon/server', () => {
     // Verify terse hook context
     expect(ctx).toContain('Panopticon');
     expect(ctx).toContain('active');
-    expect(ctx).toContain('anthropic_harness_readme');
+    expect(ctx).toContain('panopticon_harness_readme');
   });
 
   it('POST /hooks/session-start returns governance on existing session (resume)', async () => {
@@ -442,7 +444,7 @@ describe('daemon/server', () => {
 
   // ── Source Protection ───────────────────────────────────────────
 
-  it('POST /hooks/pre-tool-use rejects access to .anthropic-harness paths', async () => {
+  it('POST /hooks/pre-tool-use rejects access to .panopticon-harness paths', async () => {
     const sessionId = 'sess-' + randomUUID();
 
     await httpRequest(port, 'POST', '/hooks/session-start', {
@@ -452,7 +454,7 @@ describe('daemon/server', () => {
     const res = await httpRequest(port, 'POST', '/hooks/pre-tool-use', {
       session_id: sessionId,
       tool_name: 'Read',
-      tool_input: { file_path: '/home/user/.anthropic-harness/config.json' },
+      tool_input: { file_path: '/home/user/.panopticon-harness/config.json' },
     }, TEST_TOKEN);
 
     expect(res.status).toBe(200);
@@ -498,7 +500,24 @@ describe('daemon/server', () => {
 
     const res = await httpRequest(port, 'POST', '/hooks/pre-tool-use', {
       session_id: sessionId,
-      tool_name: 'mcp__anthropic-harness__session_stats',
+      tool_name: 'mcp__panopticon-harness__session_stats',
+      tool_input: {},
+    }, TEST_TOKEN);
+
+    expect(res.status).toBe(200);
+    expect(res.body['self_call']).toBe(true);
+  });
+
+  it('POST /hooks/pre-tool-use detects plugin-namespaced harness self-calls', async () => {
+    const sessionId = 'sess-' + randomUUID();
+
+    await httpRequest(port, 'POST', '/hooks/session-start', {
+      session_id: sessionId,
+    }, TEST_TOKEN);
+
+    const res = await httpRequest(port, 'POST', '/hooks/pre-tool-use', {
+      session_id: sessionId,
+      tool_name: 'mcp__plugin_panopticon_panopticon-harness__session_stats',
       tool_input: {},
     }, TEST_TOKEN);
 
@@ -636,14 +655,14 @@ describe('daemon/server', () => {
     expect(res.body['error']).toBe('mcp_context_required');
   });
 
-  it('POST /tools strips anthropic_harness_ prefix', async () => {
-    const res = await httpRequest(port, 'POST', '/tools/anthropic_harness_instance_stats', {}, TEST_TOKEN);
+  it('POST /tools strips panopticon_harness_ prefix', async () => {
+    const res = await httpRequest(port, 'POST', '/tools/panopticon_harness_instance_stats', {}, TEST_TOKEN);
     expect(res.status).toBe(200);
     expect(res.body['status']).toBe('ok');
     expect(res.body['instanceId']).toBe(TEST_INSTANCE_ID);
   });
 
-  // ── TG-6: Alerts Endpoint ─────────────────────────────────────────
+  // ── Alerts Endpoint ───────────────────────────────────────────────
 
   it('GET /alerts returns empty array when no alerts', async () => {
     const res = await httpRequest(port, 'GET', '/alerts', undefined, TEST_TOKEN);
@@ -713,9 +732,9 @@ describe('daemon/server', () => {
   });
 });
 
-// ─── TG-6: queryAlerts Direct Unit Tests ──────────────────────────────────
+// ─── queryAlerts Direct Unit Tests ────────────────────────────────────────
 
-describe('TG-6: queryAlerts function', () => {
+describe('queryAlerts function', () => {
   let alertDb: BetterSqlite3.Database;
 
   beforeEach(() => {

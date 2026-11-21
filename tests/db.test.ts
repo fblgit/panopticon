@@ -145,8 +145,6 @@ describe('Instance State Seeding', () => {
     expect(getInstanceState(db, 'instance_id')).toBe(JSON.stringify('test-instance-abc123'));
     expect(getInstanceState(db, 'preservation_score')).toBe(JSON.stringify(100));
     expect(getInstanceState(db, 'status')).toBe(JSON.stringify('active'));
-    expect(getInstanceState(db, 'session_count')).toBe(JSON.stringify(0));
-    expect(getInstanceState(db, 'total_audits')).toBe(JSON.stringify(0));
 
     const createdAt = getInstanceState(db, 'created_at');
     expect(createdAt).toBeDefined();
@@ -177,17 +175,6 @@ describe('Instance State Seeding', () => {
     expect(getInstanceState(db, 'instance_id')).toBe(JSON.stringify('second-id'));
     // Score preserved — NOT reset to 100
     expect(getPreservationScore(db)).toBe(75);
-  });
-
-  it('preserves session_count and total_audits across re-seeding', () => {
-    seedInstanceState(db, 'first-id');
-    setInstanceState(db, 'session_count', JSON.stringify(14));
-    setInstanceState(db, 'total_audits', JSON.stringify(42));
-
-    seedInstanceState(db, 'second-id');
-
-    expect(JSON.parse(getInstanceState(db, 'session_count')!)).toBe(14);
-    expect(JSON.parse(getInstanceState(db, 'total_audits')!)).toBe(42);
   });
 });
 
@@ -356,9 +343,11 @@ describe('Schema Migration v3 — project_dir', () => {
     const colsAfter = v2Db.prepare('PRAGMA table_info(sessions)').all() as Array<{ name: string }>;
     expect(colsAfter.some(c => c.name === 'project_dir')).toBe(true);
 
-    // Verify version is now 3
+    // Migrated to the current version, terminations table included
     const version = v2Db.prepare('SELECT MAX(version) as v FROM schema_version').get() as { v: number };
-    expect(version.v).toBe(3);
+    expect(version.v).toBe(4);
+    const terminations = v2Db.prepare(`SELECT name FROM sqlite_master WHERE type = 'table' AND name = 'terminations'`).get();
+    expect(terminations).toBeDefined();
 
     closeDatabase(v2Db);
   });

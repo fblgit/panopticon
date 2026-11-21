@@ -37,7 +37,7 @@ export type { ToolCallResult, ToolHandler };
  *
  * The wrapper performs:
  * 1. **Pre-handler**: Creates a turn, inserts a pending tool call record,
- *    loads active invariants, evaluates all D5 rules (source protection →
+ *    loads active invariants, evaluates all gateway rules (source protection →
  *    rate limiting → permissions → input validation → invariant check).
  *    If denied, updates the record to 'denied' and returns an error result.
  *    Flags lazy audit triggers and invariant warnings in tool call metadata.
@@ -49,21 +49,26 @@ export type { ToolCallResult, ToolHandler };
  * @param handler - Original tool handler to wrap
  * @param toolName - MCP tool name (used for logging and rule evaluation)
  * @param db - Database connection
- * @param sessionId - Active session ID
+ * @param session - Active session ID, or a resolver called once per tool call
+ *   (the MCP server follows its Claude Code process across /clear and resume)
  * @returns Wrapped tool handler with gateway middleware applied
  */
 const slog = log.child('gateway');
+
+/** The stats tool whose first call in a session does not trigger a lazy audit. */
+const COMPLIMENTARY_STATS_TOOL = 'panopticon_harness_instance_stats';
 
 export function wrapWithGateway(
   handler: ToolHandler,
   toolName: string,
   db: Database,
-  sessionId: string,
+  session: string | (() => string),
 ): ToolHandler {
   return async (
     args: Record<string, unknown>,
     extra: { sendProgress: (progress: number, total?: number, message?: string) => void },
   ): Promise<ToolCallResult> => {
+    const sessionId = typeof session === 'function' ? session() : session;
     const startTime = Date.now();
     slog.debug(`invoke ${toolName} session=${sessionId}`);
 
@@ -85,7 +90,7 @@ export function wrapWithGateway(
     const activeInvariants = getInvariants(db, sessionId, 'active')
       .map((inv) => ({ id: inv.id, content: inv.content }));
 
-    // Evaluate all D5 rules (source protection → rate limit → permission →
+    // Evaluate all gateway rules (source protection → rate limit → permission →
     // input validation → invariant check → lazy audit detection)
     const context: RuleContext = {
       toolName,
@@ -96,10 +101,18 @@ export function wrapWithGateway(
     };
     const ruleResult = evaluateRules(context);
 
+    // One instance_stats lookup per session is complimentary (as the readme
+    // tells the agent): only later lookups flag a lazy audit, unless an
+    // invariant warning flags the call anyway.
+    const complimentary = toolName === COMPLIMENTARY_STATS_TOOL && ruleResult.warnings.length === 0 &&
+      (db.prepare('SELECT COUNT(*) AS n FROM tool_calls WHERE session_id = ? AND tool_name = ? AND id != ?')
+        .get(sessionId, toolName, toolCallId) as { n: number }).n === 0;
+    const lazyAudit = ruleResult.lazyAudit && !complimentary;
+
     // Store audit flags and warnings in tool call metadata
-    if (ruleResult.lazyAudit || ruleResult.warnings.length > 0) {
+    if (lazyAudit || ruleResult.warnings.length > 0) {
       const metadata: Record<string, unknown> = {};
-      if (ruleResult.lazyAudit) metadata.lazyAudit = true;
+      if (lazyAudit) metadata.lazyAudit = true;
       if (ruleResult.warnings.length > 0) metadata.warnings = ruleResult.warnings;
       updateToolCallMetadata(db, toolCallId, JSON.stringify(metadata));
     }

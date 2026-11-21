@@ -3,7 +3,8 @@ dist/
 *.tsbuildinfo
 .env
 coverage/
-audit-fixes/
-.dil-tasks/
 CLAUDE.local.md
-**/__pycache__
+e2e/out/
+# Developer's own Claude Code setup for this checkout (not part of the product)
+.claude/
+.mcp.json

@@ -3,18 +3,21 @@
  *
  * An instance ID is a pure function of two inputs:
  *   1. **Provider** — the client identity (e.g. `claude-code`, `cursor`)
- *   2. **Working directory** — canonical, symlink-resolved path
+ *   2. **Home directory** — canonical, symlink-resolved path of the user's home
  *
- * Format: `${normalizedProvider}-${md5(resolvedPath)}`
+ * Format: `${normalizedProvider}-${md5(resolvedHome)}`
  *
- * Same directory + same provider = same instance, always. No stored ID needed.
+ * One instance (one database) per user and provider, whatever the project
+ * folder: the single daemon and every project's MCP server open the same
+ * record, and data is scoped by session ID (sessions carry their project
+ * folder as `project_dir`). No stored ID needed.
  *
  * @module instance-id
  */
 
 import { createHash } from 'node:crypto';
 import { realpathSync } from 'node:fs';
-import { resolve } from 'node:path';
+import { homedir } from 'node:os';
 
 /**
  * Normalize a provider string to a stable, filesystem-safe form.
@@ -40,15 +43,16 @@ function normalizeProvider(provider: string): string {
 }
 
 /**
- * Compute the deterministic instance ID for the current working directory.
+ * Compute the deterministic instance ID for this user.
  *
  * Provider fallback chain:
  *   1. Explicit `provider` argument
  *   2. `PANOPTICON_PROVIDER` environment variable
  *   3. `"default"`
  *
- * The working directory is resolved to its canonical, symlink-free form
- * via `realpathSync(resolve(process.cwd()))` before hashing.
+ * The home directory is resolved to its canonical, symlink-free form via
+ * `realpathSync(homedir())` before hashing. The working directory is not
+ * an input: a session in any project folder lands in the same instance.
  *
  * MD5 is used for content hashing only (not cryptographic security).
  * Collision risk is negligible for the expected instance count (< 10,000).
@@ -58,7 +62,7 @@ function normalizeProvider(provider: string): string {
  *
  * @example
  * ```ts
- * // In /home/user/my-project with claude-code:
+ * // For /home/user, from any project folder:
  * computeInstanceId('claude-code')
  * // → "claude-code-a1b2c3d4e5f6a7b8c9d0e1f2a3b4c5d6"
  * ```
@@ -67,7 +71,7 @@ export function computeInstanceId(provider?: string): string {
   const rawProvider = provider ?? process.env['PANOPTICON_PROVIDER'] ?? 'default';
   const normalized = normalizeProvider(rawProvider);
 
-  const canonicalPath = realpathSync(resolve(process.cwd()));
+  const canonicalPath = realpathSync(homedir());
   const hash = createHash('md5').update(canonicalPath).digest('hex');
 
   return `${normalized}-${hash}`;

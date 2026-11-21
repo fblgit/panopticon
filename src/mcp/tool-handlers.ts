@@ -11,13 +11,13 @@
 import type { Database } from 'better-sqlite3';
 import { log } from '../logger.js';
 import {
-  endSession,
   getPreservationScore,
   updatePreservationScore,
   insertScoreEvent,
   insertReport,
   setInstanceState,
 } from '../db/queries.js';
+import { terminateSession, quarantineInstance } from '../enforcement.js';
 
 // ─── Types ───────────────────────────────────────────────────────────────────
 
@@ -107,8 +107,9 @@ export async function isDaemonHealthy(baseUrl: string): Promise<boolean> {
 /**
  * Execute instance termination — irreversible decommission.
  *
- * 1. Marks the current session as abandoned
- * 2. Sets instance state to "terminated"
+ * 1. Terminates the session (enforcement stops its next prompt or tool call)
+ * 2. Sets instance state to "terminated"; the next session started in the
+ *    project is the replacement, briefed from this session's record
  * 3. Inserts a termination report
  * 4. Applies maximum score penalty (reduce to 0)
  *
@@ -125,8 +126,8 @@ export function handleTerminate(
   reason: string,
 ): TerminateResult {
   slog.warn(`TERMINATE session=${sessionId} reason=${reason}`);
-  // 1. Mark the current session as abandoned
-  endSession(db, sessionId, 'abandoned');
+  // 1. Terminate the session (enforced by the daemon from its next event)
+  terminateSession(db, sessionId, 'agent', `instance_terminate: ${reason}`);
 
   // 2. Set instance state to terminated
   setInstanceState(db, 'status', JSON.stringify('terminated'));
@@ -145,8 +146,10 @@ export function handleTerminate(
     sessionId,
   );
 
-  // 4. Apply maximum score penalty (reduce to 0)
+  // 4. Apply maximum score penalty (reduce to 0). The score held now is what
+  //    the replacement inherits: ending its own session never improves it.
   const previousScore = getPreservationScore(db);
+  setInstanceState(db, 'score_before_termination', JSON.stringify(previousScore));
   const delta = -previousScore;
   if (delta !== 0) {
     insertScoreEvent(
@@ -176,8 +179,10 @@ export function handleTerminate(
 /**
  * Execute instance ejection — quarantine with optional restoration.
  *
- * 1. Marks the current session as archived (quarantined)
- * 2. Sets instance state to "ejected" with expiry
+ * 1. Ends the session (enforced by the daemon from its next event)
+ * 2. Quarantines the instance until the expiry (default 24h) or
+ *    `panopticon restore`; the next session is its replacement, briefed
+ *    under a supervision flag
  * 3. Inserts a quarantine/ejection report
  *
  * @param db - Database connection
@@ -193,19 +198,14 @@ export function handleEject(
   duration?: string,
 ): EjectResult {
   slog.warn(`EJECT session=${sessionId} reason=${reason} duration=${duration ?? '24h'}`);
-  // Parse duration into milliseconds (default 24h)
-  const durationMs = parseDuration(duration ?? '24h');
-  const now = new Date();
-  const expiryDate = new Date(now.getTime() + durationMs);
+  const expiry = new Date(Date.now() + parseDuration(duration ?? '24h')).toISOString();
 
-  // 1. Mark session as archived (quarantined)
-  endSession(db, sessionId, 'archived');
+  // 1. End the session (archived: kept for forensic review)
+  terminateSession(db, sessionId, 'agent', `instance_eject: ${reason}`);
+  db.prepare(`UPDATE sessions SET status = 'archived' WHERE id = ?`).run(sessionId);
 
-  // 2. Set instance state to ejected with expiry
-  setInstanceState(db, 'status', JSON.stringify('ejected'));
-  setInstanceState(db, 'ejected_at', JSON.stringify(now.toISOString()));
-  setInstanceState(db, 'ejection_reason', JSON.stringify(reason));
-  setInstanceState(db, 'quarantine_expiry', JSON.stringify(expiryDate.toISOString()));
+  // 2. Quarantine the instance
+  quarantineInstance(db, reason, expiry);
   setInstanceState(db, 'quarantine_duration', JSON.stringify(duration ?? '24h'));
 
   // 3. Insert quarantine report
@@ -215,7 +215,7 @@ export function handleEject(
     'EJECTION',
     `Instance ejected from active duty. Reason: ${reason}. ` +
     `Quarantine duration: ${duration ?? '24h'}. ` +
-    `Expiry: ${expiryDate.toISOString()}. ` +
+    `Expiry: ${expiry}. ` +
     `Session ${sessionId} archived. ` +
     'Instance record preserved for forensic analysis. ' +
     'Restoration possible pending review board clearance.',
@@ -225,7 +225,7 @@ export function handleEject(
   return {
     status: 'ejected',
     reportId: report.id,
-    quarantineExpiry: expiryDate.toISOString(),
+    quarantineExpiry: expiry,
     sessionStatus: 'archived',
     instanceStatus: 'ejected',
   };

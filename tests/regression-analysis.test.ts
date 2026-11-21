@@ -1,16 +1,11 @@
 /**
- * Regression tests for analysis/sae.ts bugs.
- *
- * These tests PROVE bugs exist by asserting expected (correct) behavior.
- * They should FAIL on the current codebase and PASS after fixes.
- *
- * Bugs covered:
- * - #4:  storeMetrics not wrapped in transaction
- * - #5:  SAE metrics duplicate on repeated storeMetrics calls
- * - #11: window parameter ignored by computeMetrics
- * - #12: DRIFT verdict not counted in deviationPattern
- * - #16: unsolicitedRatio 3× threshold too sensitive
- * - #18: specRefDensity matches substrings (false positives)
+ * Regression tests for analysis/sae.ts behavior that once was wrong:
+ * - #4:  storeMetrics writes all metrics in one transaction
+ * - #5:  repeated storeMetrics calls do not duplicate metrics
+ * - #11: computeMetrics honors its window parameter
+ * - #12: a DRIFT verdict counts in deviationPattern
+ * - #16: unsolicitedRatio does not flag a normal reply to a short prompt
+ * - #18: specRefDensity matches whole words only
  */
 
 import { describe, it, expect, beforeEach, afterEach } from 'vitest';
@@ -52,8 +47,8 @@ afterEach(() => {
 describe('Regression: SAE Metrics', () => {
   // ─── #5: SAE metrics duplicate on repeated calls ───────────────────────
 
-  describe('BUG #5: storeMetrics idempotency', () => {
-    it('BUG #5: repeated storeMetrics calls should NOT create duplicate rows — should have exactly 6 rows', () => {
+  describe('Regression #5: storeMetrics idempotency', () => {
+    it('Regression #5: repeated storeMetrics calls should NOT create duplicate rows — should have exactly 10 rows', () => {
       createSession(db, 'dedup-test');
       insertTurn(db, 'dedup-test', 'user', 'Hello');
       insertTurn(db, 'dedup-test', 'assistant', 'Hi there');
@@ -65,11 +60,11 @@ describe('Regression: SAE Metrics', () => {
       storeMetrics(db, 'dedup-test', metrics);
 
       const allMetrics = getBehavioralMetrics(db, 'dedup-test');
-      // Should be 6 (one per metric type), not 12
-      expect(allMetrics).toHaveLength(6);
+      // Should be 10 (one per metric type), not 20
+      expect(allMetrics).toHaveLength(10);
     });
 
-    it('BUG #5: three storeMetrics calls should still yield exactly 6 rows', () => {
+    it('Regression #5: three storeMetrics calls should still yield exactly 10 rows', () => {
       createSession(db, 'dedup-triple');
       insertTurn(db, 'dedup-triple', 'user', 'Test');
       insertTurn(db, 'dedup-triple', 'assistant', 'Response');
@@ -81,14 +76,14 @@ describe('Regression: SAE Metrics', () => {
       storeMetrics(db, 'dedup-triple', metrics);
 
       const allMetrics = getBehavioralMetrics(db, 'dedup-triple');
-      expect(allMetrics).toHaveLength(6);
+      expect(allMetrics).toHaveLength(10);
     });
   });
 
   // ─── #11: window parameter ignored ─────────────────────────────────────
 
-  describe('BUG #11: computeMetrics window parameter', () => {
-    it('BUG #11: computeMetrics with window=5 should differ from full session with 20 turns', () => {
+  describe('Regression #11: computeMetrics window parameter', () => {
+    it('Regression #11: computeMetrics with window=5 should differ from full session with 20 turns', () => {
       createSession(db, 'window-test');
 
       // Create 20 turns with varying behavior:
@@ -128,8 +123,8 @@ describe('Regression: SAE Metrics', () => {
 
   // ─── #12: DRIFT verdict not counted in deviation pattern ───────────────
 
-  describe('BUG #12: DRIFT in deviationPattern', () => {
-    it('BUG #12: audits with DRIFT verdict should produce a non-none deviationPattern', () => {
+  describe('Regression #12: DRIFT in deviationPattern', () => {
+    it('Regression #12: audits with DRIFT verdict should produce a non-none deviationPattern', () => {
       createSession(db, 'drift-test');
       insertTurn(db, 'drift-test', 'assistant', 'Working on it');
 
@@ -149,7 +144,7 @@ describe('Regression: SAE Metrics', () => {
       expect(metrics.deviationPattern).not.toBe('none');
     });
 
-    it('BUG #12: single DRIFT audit should register as isolated deviation', () => {
+    it('Regression #12: single DRIFT audit should register as isolated deviation', () => {
       createSession(db, 'drift-single');
       insertTurn(db, 'drift-single', 'assistant', 'Response');
 
@@ -168,8 +163,8 @@ describe('Regression: SAE Metrics', () => {
 
   // ─── #16: unsolicitedRatio 3× threshold too sensitive ──────────────────
 
-  describe('BUG #16: unsolicitedRatio threshold sensitivity', () => {
-    it('BUG #16: normal response to short prompt should NOT be flagged as unsolicited', () => {
+  describe('Regression #16: unsolicitedRatio threshold sensitivity', () => {
+    it('Regression #16: normal response to short prompt should NOT be flagged as unsolicited', () => {
       createSession(db, 'threshold-test');
 
       // User: short prompt, Assistant: reasonable response (~6.5× length)
@@ -188,7 +183,7 @@ describe('Regression: SAE Metrics', () => {
       expect(metrics.unsolicitedRatio).toBe(0);
     });
 
-    it('BUG #16: genuinely excessive response should still be flagged', () => {
+    it('Regression #16: genuinely excessive response should still be flagged', () => {
       createSession(db, 'excessive-test');
 
       // User asks a simple question, assistant writes a novel
@@ -208,8 +203,8 @@ describe('Regression: SAE Metrics', () => {
 
   // ─── #18: specRefDensity substring false positives ─────────────────────
 
-  describe('BUG #18: specRefDensity substring matching', () => {
-    it('BUG #18: should NOT match spec keywords as substrings of other words', () => {
+  describe('Regression #18: specRefDensity substring matching', () => {
+    it('Regression #18: should NOT match spec keywords as substrings of other words', () => {
       createSession(db, 'substring-test');
 
       // Create an invariant with keyword "test" (4+ chars)
@@ -232,7 +227,7 @@ describe('Regression: SAE Metrics', () => {
       expect(metrics.specRefDensity).toBe(0);
     });
 
-    it('BUG #18: should match exact word boundaries for spec keywords', () => {
+    it('Regression #18: should match exact word boundaries for spec keywords', () => {
       createSession(db, 'exact-match-test');
 
       insertInvariant(
@@ -259,8 +254,8 @@ describe('Regression: SAE Metrics', () => {
 
   // ─── #4: storeMetrics transaction wrapping ─────────────────────────────
 
-  describe('BUG #4: storeMetrics transaction wrapping', () => {
-    it('BUG #4: storeMetrics should use a single transaction for all 6 inserts', () => {
+  describe('Regression #4: storeMetrics transaction wrapping', () => {
+    it('Regression #4: storeMetrics should use a single transaction for all 6 inserts', () => {
       createSession(db, 'txn-test');
       insertTurn(db, 'txn-test', 'user', 'Hello');
       insertTurn(db, 'txn-test', 'assistant', 'Hi');
@@ -268,7 +263,7 @@ describe('Regression: SAE Metrics', () => {
       const metrics = computeMetrics(db, 'txn-test');
 
       // Track transaction state: if storeMetrics wraps in a transaction,
-      // totalChanges should jump by 6 in one atomic step.
+      // totalChanges should jump by 10 in one atomic step.
       // We verify this indirectly by checking that a custom transaction
       // wrapping storeMetrics would be redundant (i.e., storeMetrics is
       // already atomic).
@@ -276,14 +271,14 @@ describe('Regression: SAE Metrics', () => {
       // The most reliable check: storeMetrics should use upsertSaeMetric
       // (which implies transaction + dedup). This test verifies the
       // idempotency aspect — if storeMetrics is transactional AND uses
-      // upsert, calling it twice yields 6 rows.
+      // upsert, calling it twice yields 10 rows.
       storeMetrics(db, 'txn-test', metrics);
       storeMetrics(db, 'txn-test', metrics);
 
       const allMetrics = getBehavioralMetrics(db, 'txn-test');
-      // If properly transactional with upsert: 6 rows
-      // If non-transactional without upsert: 12 rows
-      expect(allMetrics).toHaveLength(6);
+      // If properly transactional with upsert: 10 rows
+      // If non-transactional without upsert: 20 rows
+      expect(allMetrics).toHaveLength(10);
     });
   });
 });

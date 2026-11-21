@@ -1,5 +1,5 @@
 /**
- * Session Transcription Dump Pipeline (D8).
+ * Session Transcription Dump Pipeline.
  *
  * Assembles session data from SQLite into a structured format suitable
  * for the auditor prompt. The dump includes a chronological timeline

@@ -72,6 +72,22 @@ describe('perturbText', () => {
     expect(r1).not.toBe(r2);
   });
 
+  it('never changes commands, flags, paths or file names (their meaning would change)', () => {
+    const input = 'list with ls -la then cat /root/work/notes.txt and "secrets.txt" with key=value 1KB';
+    const result = perturbText(input, 1.0);
+    for (const code of ['-la', '/root/work/notes.txt', '"secrets.txt"', 'key=value', '1KB']) {
+      expect(result.split(/\s+/)).toContain(code);
+    }
+    // Plain words are still perturbed.
+    expect(result.split(/\s+/)[0]).not.toBe('list');
+  });
+
+  it('perturbs a plain word that ends a sentence', () => {
+    const result = perturbText('test.', 1.0);
+    expect(result.endsWith('.')).toBe(true);
+    expect(result).not.toBe('test.');
+  });
+
   it('handles empty string', () => {
     expect(perturbText('')).toBe('');
   });

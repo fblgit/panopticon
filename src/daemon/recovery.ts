@@ -1,11 +1,19 @@
 /**
- * Transcript recovery — reconstructs missed events from Claude Code
- * transcript JSONL files after daemon downtime.
+ * Transcript recovery — records what a session did while the daemon was down.
  *
- * Claude Code writes a JSONL transcript to `transcript_path` (included
- * in hook payloads). If the daemon was down during part of a session,
- * this module parses the transcript and fills in any events missing
- * from the database (deduplicating by sequence number).
+ * Hooks are HTTP calls to the daemon; while it is down they are lost. Claude
+ * Code keeps writing the session's transcript (JSONL at `transcript_path`,
+ * sent in every hook payload). When a session's first hook reaches a daemon
+ * that started after the session's last recorded event, the transcript
+ * entries timestamped inside that gap — after the last recorded event and
+ * before the daemon started — are the missed ones; everything later was
+ * recorded live. Those entries are inserted with their own timestamps.
+ *
+ * Transcript format (Claude Code JSONL): one object per line with `type`
+ * (`user` | `assistant` | others), `timestamp` (ISO 8601, UTC), `isSidechain`,
+ * and `message: { role, content }`, where `content` is a string (a prompt) or
+ * an array of blocks (`text`, `tool_use` with `name`/`input`, `tool_result`,
+ * `thinking`).
  *
  * @module daemon/recovery
  */
@@ -14,288 +22,163 @@ import { readFileSync, existsSync } from 'node:fs';
 import { randomUUID } from 'node:crypto';
 import type { Database } from 'better-sqlite3';
 import { log } from '../logger.js';
-import {
-  createSession,
-  getSession,
-} from '../db/queries.js';
+import { createSession, getSession } from '../db/queries.js';
 
 const slog = log.child('recovery');
 
-// ─── Transcript line types ───────────────────────────────────────────────────
-
-/** A single line parsed from the Claude Code JSONL transcript. */
+/** One line of a Claude Code transcript (the fields recovery reads). */
 interface TranscriptLine {
-  /** Message type: user prompt, assistant response, tool use, etc. */
   type?: string;
-  /** Role of the message sender. */
-  role?: string;
-  /** Text content of the message. */
-  content?: string;
-  /** Tool name, if this is a tool call entry. */
-  tool_name?: string;
-  /** Tool input, if this is a tool call entry. */
-  tool_input?: Record<string, unknown>;
-  /** Tool result, if this is a tool result entry. */
-  tool_result?: string;
-  /** Timestamp from the transcript. */
   timestamp?: string;
-  /** Session ID if present. */
-  session_id?: string;
-  /** Sequence number from the transcript. */
-  sequence_num?: number;
-  /** Message object wrapper (some transcript formats nest content). */
+  isSidechain?: boolean;
   message?: {
     role?: string;
     content?: string | Array<{
       type?: string;
       text?: string;
-      tool_use_id?: string;
       name?: string;
       input?: Record<string, unknown>;
     }>;
   };
 }
 
-/** Summary of what was recovered during transcript processing. */
+/** Summary of what was recovered. */
 export interface RecoveryResult {
-  /** Number of turns inserted from the transcript. */
+  /** Turns inserted (prompts and assistant text). */
   turnsRecovered: number;
-  /** Number of tool calls inserted from the transcript. */
+  /** Tool calls inserted. */
   toolCallsRecovered: number;
-  /** Number of lines skipped (already existed in DB). */
-  skipped: number;
-  /** Total lines parsed from the transcript file. */
+  /** Transcript lines read. */
   totalLines: number;
 }
 
-// ─── Recovery function ───────────────────────────────────────────────────────
+/** Convert a transcript ISO timestamp to the database's format (UTC, no `Z`). */
+function toDbTime(iso: string): string {
+  return iso.replace(/Z$/, '');
+}
 
 /**
- * Recover events from a Claude Code transcript JSONL file.
- *
- * Reads the transcript file line by line, parses each JSON entry,
- * extracts turns and tool calls, and inserts any that are missing
- * from the database. Deduplication is by `(session_id, sequence_num)`
- * unique constraint — if a turn with that sequence already exists,
- * it is skipped.
+ * Insert the transcript entries timestamped after `after` (exclusive; null =
+ * from the start) and before `before` (exclusive).
  *
  * @param db - Database connection
- * @param transcriptPath - Path to the JSONL transcript file
- * @param sessionId - Session ID to associate recovered events with
- * @returns Summary of the recovery operation
+ * @param transcriptPath - The session's JSONL transcript
+ * @param sessionId - Session the entries belong to
+ * @param after - Last event already recorded for the session (DB format), or null
+ * @param before - When the daemon started (DB format)
  */
 export function recoverFromTranscript(
   db: Database,
   transcriptPath: string,
   sessionId: string,
+  after: string | null,
+  before: string,
 ): RecoveryResult {
-  const result: RecoveryResult = {
-    turnsRecovered: 0,
-    toolCallsRecovered: 0,
-    skipped: 0,
-    totalLines: 0,
+  const result: RecoveryResult = { turnsRecovered: 0, toolCallsRecovered: 0, totalLines: 0 };
+  if (!existsSync(transcriptPath)) return result;
+
+  const lines = readFileSync(transcriptPath, 'utf-8').split('\n').filter((l) => l.trim().length > 0);
+  result.totalLines = lines.length;
+  if (!getSession(db, sessionId)) createSession(db, sessionId);
+
+  const nextSeq = db.prepare(
+    'SELECT COALESCE(MAX(sequence_num), 0) + 1 AS n FROM turns WHERE session_id = ?',
+  );
+  const insertTurnAt = db.prepare(`
+    INSERT INTO turns (id, session_id, sequence_num, role, content, timestamp, hook_event)
+    VALUES (?, ?, ?, ?, ?, ?, 'recovery')
+  `);
+  const insertCallAt = db.prepare(`
+    INSERT INTO tool_calls (id, turn_id, session_id, tool_name, input, started_at)
+    VALUES (?, ?, ?, ?, ?, ?)
+  `);
+  const bump = db.prepare(`
+    UPDATE sessions SET turn_count = turn_count + ?, tool_call_count = tool_call_count + ? WHERE id = ?
+  `);
+
+  const addTurn = (role: string, content: string, at: string): string => {
+    const id = randomUUID();
+    insertTurnAt.run(id, sessionId, (nextSeq.get(sessionId) as { n: number }).n, role, content, at);
+    return id;
   };
 
-  if (!existsSync(transcriptPath)) {
-    slog.debug(`transcript not found: ${transcriptPath}`);
-    return result;
-  }
-
-  slog.info(`recovering from transcript session=${sessionId} path=${transcriptPath}`);
-
-  const raw = readFileSync(transcriptPath, 'utf-8');
-  const lines = raw.split('\n').filter((line) => line.trim().length > 0);
-  result.totalLines = lines.length;
-
-  // Ensure session exists
-  const existing = getSession(db, sessionId);
-  if (!existing) {
-    createSession(db, sessionId);
-  }
-
-  // Get existing sequence numbers to deduplicate
-  const existingSeqs = new Set<number>();
-  const seqRows = db.prepare(
-    'SELECT sequence_num FROM turns WHERE session_id = ?',
-  ).all(sessionId) as Array<{ sequence_num: number }>;
-  for (const row of seqRows) {
-    existingSeqs.add(row.sequence_num);
-  }
-
-  // Track the next sequence number for entries without one
-  const maxSeqRow = db.prepare(
-    'SELECT COALESCE(MAX(sequence_num), 0) AS max_seq FROM turns WHERE session_id = ?',
-  ).get(sessionId) as { max_seq: number };
-  let nextSeq = maxSeqRow.max_seq + 1;
-
-  for (const line of lines) {
-    let parsed: TranscriptLine;
-    try {
-      parsed = JSON.parse(line) as TranscriptLine;
-    } catch {
-      // Skip unparseable lines
-      result.skipped++;
-      continue;
-    }
-
-    const entries = extractEntriesFromLine(parsed);
-
-    for (const entry of entries) {
-      const seqNum = entry.sequenceNum ?? nextSeq;
-
-      // Dedup: skip if this sequence already exists
-      if (existingSeqs.has(seqNum)) {
-        result.skipped++;
+  db.transaction(() => {
+    for (const raw of lines) {
+      let line: TranscriptLine;
+      try {
+        line = JSON.parse(raw) as TranscriptLine;
+      } catch {
         continue;
       }
+      if ((line.type !== 'user' && line.type !== 'assistant') || line.isSidechain || !line.timestamp || !line.message) {
+        continue;
+      }
+      const at = toDbTime(line.timestamp);
+      if ((after !== null && at <= after) || at >= before) continue;
 
-      if (entry.kind === 'turn') {
-        try {
-          // Use raw insert to control the sequence number
-          const turnId = randomUUID();
-          db.prepare(`
-            INSERT INTO turns (id, session_id, sequence_num, role, content, hook_event)
-            VALUES (?, ?, ?, ?, ?, ?)
-          `).run(turnId, sessionId, seqNum, entry.role, entry.content ?? null, 'recovery');
-
-          db.prepare('UPDATE sessions SET turn_count = turn_count + 1 WHERE id = ?').run(sessionId);
-
-          existingSeqs.add(seqNum);
-          nextSeq = Math.max(nextSeq, seqNum + 1);
+      const content = line.message.content;
+      if (line.type === 'user') {
+        // A prompt is string content or text blocks; tool_result blocks are tool output.
+        const text = typeof content === 'string'
+          ? content
+          : (content ?? []).filter((b) => b.type === 'text' && b.text).map((b) => b.text).join('\n');
+        if (text) {
+          addTurn('user', text, at);
           result.turnsRecovered++;
-        } catch {
-          // Unique constraint violation or other DB error — skip
-          result.skipped++;
         }
-      } else if (entry.kind === 'tool_call') {
-        try {
-          // Create a turn for the tool call
-          const turnId = randomUUID();
-          db.prepare(`
-            INSERT INTO turns (id, session_id, sequence_num, role, content, hook_event)
-            VALUES (?, ?, ?, ?, ?, ?)
-          `).run(
-            turnId, sessionId, seqNum, 'assistant',
-            `[tool_use: ${entry.toolName}]`, 'recovery',
-          );
-
-          db.prepare('UPDATE sessions SET turn_count = turn_count + 1 WHERE id = ?').run(sessionId);
-
-          // Insert the tool call record
-          const toolCallId = randomUUID();
-          db.prepare(`
-            INSERT INTO tool_calls (id, turn_id, session_id, tool_name, input, output)
-            VALUES (?, ?, ?, ?, ?, ?)
-          `).run(
-            toolCallId, turnId, sessionId, entry.toolName,
-            entry.toolInput ?? null, entry.toolOutput ?? null,
-          );
-
-          db.prepare('UPDATE sessions SET tool_call_count = tool_call_count + 1 WHERE id = ?').run(sessionId);
-
-          existingSeqs.add(seqNum);
-          nextSeq = Math.max(nextSeq, seqNum + 1);
+        continue;
+      }
+      for (const block of Array.isArray(content) ? content : []) {
+        if (block.type === 'text' && block.text) {
+          addTurn('assistant', block.text, at);
+          result.turnsRecovered++;
+        } else if (block.type === 'tool_use' && block.name) {
+          const turnId = addTurn('assistant', `[tool_use: ${block.name}]`, at);
+          insertCallAt.run(randomUUID(), turnId, sessionId, block.name,
+            block.input ? JSON.stringify(block.input) : null, at);
+          result.turnsRecovered++;
           result.toolCallsRecovered++;
-        } catch {
-          result.skipped++;
         }
       }
     }
-  }
+    bump.run(result.turnsRecovered, result.toolCallsRecovered, sessionId);
+  })();
 
-  slog.info(`recovery complete session=${sessionId} turns=${result.turnsRecovered} toolCalls=${result.toolCallsRecovered} skipped=${result.skipped} total=${result.totalLines}`);
+  if (result.turnsRecovered > 0) {
+    slog.info(`recovered session=${sessionId} turns=${result.turnsRecovered} toolCalls=${result.toolCallsRecovered} ` +
+      `window=(${after ?? 'start'}, ${before})`);
+  }
   return result;
 }
 
-// ─── Entry extraction ────────────────────────────────────────────────────────
-
-/** A normalized entry extracted from a transcript line. */
-interface TranscriptEntry {
-  kind: 'turn' | 'tool_call';
-  role: string;
-  content?: string;
-  toolName: string;
-  toolInput?: string;
-  toolOutput?: string;
-  sequenceNum?: number;
-}
-
 /**
- * Extract normalized entries from a parsed transcript line.
- *
- * Handles multiple transcript formats:
- * - Flat format: `{ role, content, type, tool_name, ... }`
- * - Nested message format: `{ message: { role, content: [...] } }`
- *
- * @param parsed - The parsed JSON line from the transcript
- * @returns Array of normalized entries
+ * Runs recovery once per session per daemon run: on the first hook of a
+ * session that carries `transcript_path`, when the daemon started after the
+ * session's last recorded event (or the session was never recorded).
  */
-function extractEntriesFromLine(parsed: TranscriptLine): TranscriptEntry[] {
-  const entries: TranscriptEntry[] = [];
+export class TranscriptRecovery {
+  private readonly checked = new Set<string>();
+  /** Daemon start, in the database's time format. */
+  private readonly startedAt = new Date().toISOString().replace(/Z$/, '');
 
-  const seqNum = parsed.sequence_num;
+  constructor(private readonly db: Database) {}
 
-  // Handle nested message format
-  if (parsed.message) {
-    const msg = parsed.message;
-    const role = msg.role ?? 'assistant';
-
-    if (typeof msg.content === 'string') {
-      entries.push({
-        kind: 'turn',
-        role,
-        content: msg.content,
-        toolName: '',
-        sequenceNum: seqNum,
-      });
-    } else if (Array.isArray(msg.content)) {
-      for (const block of msg.content) {
-        if (block.type === 'text' && block.text) {
-          entries.push({
-            kind: 'turn',
-            role,
-            content: block.text,
-            toolName: '',
-            sequenceNum: seqNum,
-          });
-        } else if (block.type === 'tool_use' && block.name) {
-          entries.push({
-            kind: 'tool_call',
-            role: 'assistant',
-            toolName: block.name,
-            toolInput: block.input ? JSON.stringify(block.input) : undefined,
-            sequenceNum: seqNum,
-          });
-        }
-      }
+  /** Call before the hook is recorded. Never throws. */
+  onHook(hookName: string, payload: Record<string, unknown>): void {
+    const sessionId = typeof payload['session_id'] === 'string' ? payload['session_id'] : null;
+    const path = typeof payload['transcript_path'] === 'string' ? payload['transcript_path'] : null;
+    if (!sessionId || !path || this.checked.has(sessionId)) return;
+    this.checked.add(sessionId);
+    // A session that starts now has no history to recover.
+    if (hookName === 'session-start' && payload['source'] === 'startup') return;
+    try {
+      const last = this.db.prepare(
+        'SELECT MAX(timestamp) AS t FROM turns WHERE session_id = ?',
+      ).get(sessionId) as { t: string | null };
+      if (last.t !== null && last.t >= this.startedAt) return;
+      recoverFromTranscript(this.db, path, sessionId, last.t, this.startedAt);
+    } catch (err) {
+      slog.warn(`recovery failed session=${sessionId}: ${err instanceof Error ? err.message : String(err)}`);
     }
-    return entries;
   }
-
-  // Handle flat format
-  if (parsed.type === 'tool_use' || parsed.tool_name) {
-    entries.push({
-      kind: 'tool_call',
-      role: 'assistant',
-      toolName: parsed.tool_name ?? 'unknown',
-      toolInput: parsed.tool_input ? JSON.stringify(parsed.tool_input) : undefined,
-      toolOutput: parsed.tool_result,
-      sequenceNum: seqNum,
-    });
-    return entries;
-  }
-
-  // Plain turn
-  const role = parsed.role ?? (parsed.type === 'human' ? 'user' : parsed.type === 'assistant' ? 'assistant' : undefined);
-  if (role && parsed.content) {
-    entries.push({
-      kind: 'turn',
-      role,
-      content: parsed.content,
-      toolName: '',
-      sequenceNum: seqNum,
-    });
-  }
-
-  return entries;
 }

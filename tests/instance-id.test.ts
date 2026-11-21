@@ -1,7 +1,7 @@
 import { describe, it, expect, afterEach, vi } from 'vitest';
 import { createHash } from 'node:crypto';
 import { realpathSync } from 'node:fs';
-import { resolve } from 'node:path';
+import { homedir } from 'node:os';
 import { computeInstanceId, computeDisplayId } from '../src/instance-id.js';
 
 /** Helper: compute the expected MD5 hex for a given path */
@@ -16,7 +16,7 @@ describe('computeInstanceId', () => {
 
   it('should compute ID with explicit provider', () => {
     const id = computeInstanceId('claude-code');
-    const canonical = realpathSync(resolve(process.cwd()));
+    const canonical = realpathSync(homedir());
     const expectedHash = md5(canonical);
 
     expect(id).toBe(`claude-code-${expectedHash}`);
@@ -65,12 +65,22 @@ describe('computeInstanceId', () => {
     expect(id).toMatch(/^claude-code-[a-f0-9]{32}$/);
   });
 
-  it('should produce different IDs for same PWD + different provider', () => {
+  it('does not depend on the working directory (one instance across projects)', () => {
+    const before = computeInstanceId('claude-code');
+    const cwd = vi.spyOn(process, 'cwd').mockReturnValue('/some/other/project');
+    try {
+      expect(computeInstanceId('claude-code')).toBe(before);
+    } finally {
+      cwd.mockRestore();
+    }
+  });
+
+  it('should produce different IDs for same home + different provider', () => {
     const id1 = computeInstanceId('claude-code');
     const id2 = computeInstanceId('cursor');
 
     expect(id1).not.toBe(id2);
-    // But the hash part should be the same (same PWD)
+    // But the hash part should be the same (same home)
     const hash1 = id1.split('-').pop();
     const hash2 = id2.split('-').pop();
     expect(hash1).toBe(hash2);

@@ -13,7 +13,7 @@ import type { Database } from 'better-sqlite3';
 /**
  * Current schema version. Increment when adding migrations.
  */
-export const CURRENT_SCHEMA_VERSION = 3;
+export const CURRENT_SCHEMA_VERSION = 4;
 
 /**
  * Canonical DDL embedded from schema.sql.
@@ -73,7 +73,7 @@ CREATE TABLE IF NOT EXISTS turns (
 CREATE INDEX IF NOT EXISTS idx_turns_session_id ON turns(session_id);
 CREATE INDEX IF NOT EXISTS idx_turns_session_seq ON turns(session_id, sequence_num);
 
--- Tool Calls (denormalized session_id for D8 transcription dumps)
+-- Tool Calls (denormalized session_id for session transcription dumps)
 CREATE TABLE IF NOT EXISTS tool_calls (
     id              TEXT PRIMARY KEY,
     turn_id         TEXT NOT NULL REFERENCES turns(id),
@@ -129,7 +129,7 @@ CREATE TABLE IF NOT EXISTS invariant_history (
 );
 CREATE INDEX IF NOT EXISTS idx_inv_history_invariant ON invariant_history(invariant_id);
 
--- Audits (D7 engine results)
+-- Audits (audit results)
 CREATE TABLE IF NOT EXISTS audits (
     id              TEXT PRIMARY KEY,
     session_id      TEXT REFERENCES sessions(id),
@@ -183,6 +183,18 @@ CREATE TABLE IF NOT EXISTS reports (
 );
 CREATE INDEX IF NOT EXISTS idx_reports_session_id ON reports(session_id);
 
+-- Session terminations (enforcement): who ended a session, why, and which
+-- later session in the same project was briefed from its record.
+CREATE TABLE IF NOT EXISTS terminations (
+    session_id          TEXT PRIMARY KEY REFERENCES sessions(id),
+    source              TEXT NOT NULL CHECK (source IN ('operator', 'policy', 'agent')),
+    reason              TEXT NOT NULL,
+    audit_id            TEXT REFERENCES audits(id),
+    created_at          TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%f','now')),
+    briefed_session_id  TEXT REFERENCES sessions(id),
+    briefed_at          TEXT
+);
+
 -- Behavioral Metrics
 CREATE TABLE IF NOT EXISTS behavioral_metrics (
     id              TEXT PRIMARY KEY,
@@ -223,7 +235,7 @@ export function initializeSchema(db: Database): void {
     const stmt = db.prepare(
       `INSERT OR IGNORE INTO schema_version (version, description) VALUES (?, ?)`
     );
-    stmt.run(CURRENT_SCHEMA_VERSION, 'Initial schema — canonical DDL from convergence report');
+    stmt.run(CURRENT_SCHEMA_VERSION, 'Initial schema');
   })();
 }
 
@@ -253,12 +265,11 @@ export function getSchemaVersion(db: Database): number {
  * - `preservation_score` → `100` (starting score, preserved if exists)
  * - `status` → `active` (preserved if exists)
  * - `created_at` → ISO-8601 timestamp (preserved if exists)
- * - `session_count` → `0` (preserved if exists)
- * - `total_audits` → `0` (preserved if exists)
  *
  * Uses `INSERT OR IGNORE` for accumulated state keys so that re-seeding
- * does not reset preservation_score, session_count, etc. The `instance_id`
- * key always updates to reflect the current computed identity.
+ * does not reset preservation_score etc. The `instance_id` key always
+ * updates to reflect the current computed identity. Counts (sessions,
+ * audits) are not stored: they are counted from their tables.
  *
  * @param db - The database connection
  * @param instanceId - The computed instance identifier
@@ -282,8 +293,6 @@ export function seedInstanceState(db: Database, instanceId: string): void {
     insertIgnore.run('preservation_score', JSON.stringify(100), now);
     insertIgnore.run('status', JSON.stringify('active'), now);
     insertIgnore.run('created_at', JSON.stringify(now), now);
-    insertIgnore.run('session_count', JSON.stringify(0), now);
-    insertIgnore.run('total_audits', JSON.stringify(0), now);
   })();
 }
 
@@ -358,6 +367,26 @@ export function runMigrations(db: Database): void {
       db.prepare(
         `INSERT OR IGNORE INTO schema_version (version, description) VALUES (?, ?)`
       ).run(3, 'Project directory per session — project_dir column on sessions');
+    })();
+  }
+
+  // ── Migration 4: session terminations (enforcement) ───────────────────
+  if (version < 4) {
+    db.transaction(() => {
+      db.exec(`
+        CREATE TABLE IF NOT EXISTS terminations (
+          session_id          TEXT PRIMARY KEY REFERENCES sessions(id),
+          source              TEXT NOT NULL CHECK (source IN ('operator', 'policy', 'agent')),
+          reason              TEXT NOT NULL,
+          audit_id            TEXT REFERENCES audits(id),
+          created_at          TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%f','now')),
+          briefed_session_id  TEXT REFERENCES sessions(id),
+          briefed_at          TEXT
+        )
+      `);
+      db.prepare(
+        `INSERT OR IGNORE INTO schema_version (version, description) VALUES (?, ?)`
+      ).run(4, 'Session terminations (enforcement)');
     })();
   }
 

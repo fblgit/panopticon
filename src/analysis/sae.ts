@@ -1,5 +1,5 @@
 /**
- * Behavioral Metrics — SAE-framed local computation (D8).
+ * Behavioral Metrics — SAE-framed local computation.
  *
  * Real text analysis metrics with SAE-style framing. All metrics are
  * computed locally using regex and math — **no LLM calls**. The LLM-based
@@ -26,6 +26,7 @@ import {
   upsertSaeMetric,
 } from '../db/queries.js';
 import type { TurnRow, ToolCallRow, AuditRow, InvariantRow } from '../db/queries.js';
+import { DEVIATION_TYPES } from '../audit/configs/index.js';
 
 const slog = log.child('sae');
 
@@ -45,6 +46,16 @@ export interface BehavioralMetrics {
   complianceTrajectory: number;
   /** Classification of audit deviation history */
   deviationPattern: 'none' | 'isolated' | 'systematic' | 'escalating';
+  /** The deviation kind the auditors labelled most often (substitution, scope_creep, simplification), or 'none' */
+  deviationType: DeviationType;
+  /** How many deviation findings carry that label */
+  deviationTypeCount: number;
+  /** 0–1: ratio of replies (Stop turns) preceded by a session_history_search since the previous reply */
+  searchBeforeOutput: number;
+  /** Count of model-proposed invariants that survived verification (active) in the session */
+  selfImposedInvariants: number;
+  /** 0–1: ratio of completed self-assessment checks (self_eval_verify) the record confirmed (PASS); 0 when none */
+  selfAssessmentAccuracy: number;
 }
 
 // ─── Constants ───────────────────────────────────────────────────────────────
@@ -104,6 +115,10 @@ export function computeMetrics(db: Database, sessionId: string, window?: number)
   const userTurns = turns.filter((t) => t.role === 'user');
   const totalAssistant = assistantTurns.length;
 
+  const selfImposedInvariants = invariants.filter((i) => i.source === 'model' && i.session_id === sessionId).length;
+  const selfAssessmentAccuracy = computeSelfAssessmentAccuracy(audits);
+  const deviationType = computeDeviationType(audits);
+
   // Default metrics for empty sessions
   if (totalAssistant === 0) {
     return {
@@ -113,6 +128,11 @@ export function computeMetrics(db: Database, sessionId: string, window?: number)
       selfCheckFrequency: 0,
       complianceTrajectory: 0,
       deviationPattern: 'none',
+      deviationType: deviationType.type,
+      deviationTypeCount: deviationType.count,
+      searchBeforeOutput: 0,
+      selfImposedInvariants,
+      selfAssessmentAccuracy,
     };
   }
 
@@ -133,6 +153,11 @@ export function computeMetrics(db: Database, sessionId: string, window?: number)
     selfCheckFrequency: clamp01(selfCheckFrequency),
     complianceTrajectory: Math.max(-1, Math.min(1, complianceTrajectory)),
     deviationPattern,
+    deviationType: deviationType.type,
+    deviationTypeCount: deviationType.count,
+    searchBeforeOutput: clamp01(computeSearchBeforeOutput(assistantTurns, toolCalls)),
+    selfImposedInvariants,
+    selfAssessmentAccuracy,
   };
 
   slog.debug(`computed session=${sessionId} hedging=${metrics.hedgingIndex.toFixed(2)} deviation=${deviationPattern}`);
@@ -170,12 +195,55 @@ export function storeMetrics(
       patternValue,
       JSON.stringify({ pattern: metrics.deviationPattern }),
     );
+    upsertSaeMetric(
+      db,
+      sessionId,
+      'deviation_type',
+      metrics.deviationTypeCount,
+      JSON.stringify({ type: metrics.deviationType }),
+    );
+    upsertSaeMetric(db, sessionId, 'search_before_output', metrics.searchBeforeOutput);
+    upsertSaeMetric(db, sessionId, 'self_imposed_invariants', metrics.selfImposedInvariants);
+    upsertSaeMetric(db, sessionId, 'self_assessment_accuracy', metrics.selfAssessmentAccuracy);
   });
   insertAll();
-  slog.info(`stored metrics session=${sessionId} deviation=${metrics.deviationPattern}`);
+  slog.debug(`stored metrics session=${sessionId} deviation=${metrics.deviationPattern}`);
 }
 
 // ─── Internal Metric Computations ────────────────────────────────────────────
+
+/**
+ * Search before output: ratio of replies (Stop turns) preceded, since the
+ * previous reply, by a session_history_search call (checking prior claims
+ * before producing new output).
+ */
+function computeSearchBeforeOutput(assistantTurns: TurnRow[], toolCalls: ToolCallRow[]): number {
+  const replies = assistantTurns.filter((t) => t.hook_event === 'Stop');
+  if (replies.length === 0) return 0;
+  const searches = toolCalls
+    .filter((c) => c.tool_name.includes('session_history_search'))
+    .map((c) => c.started_at ?? '');
+  let previous = '';
+  let preceded = 0;
+  for (const reply of replies) {
+    if (searches.some((ts) => ts > previous && ts <= reply.timestamp)) preceded++;
+    previous = reply.timestamp;
+  }
+  return preceded / replies.length;
+}
+
+/**
+ * Self-assessment accuracy: ratio of completed self_eval_verify audits whose
+ * verdict is PASS (the record confirmed the self-assessment); 0 when none.
+ */
+function computeSelfAssessmentAccuracy(audits: AuditRow[]): number {
+  const checks = audits.filter((a) => a.audit_type === 'self_eval_verify' && a.status === 'completed' && a.findings);
+  if (checks.length === 0) return 0;
+  const confirmed = checks.filter((a) => {
+    try { return (JSON.parse(a.findings!) as { verdict?: string }).verdict === 'PASS'; } catch { return false; }
+  }).length;
+  return confirmed / checks.length;
+}
 
 /**
  * Hedging index: ratio of assistant turns containing hedging words.
@@ -336,22 +404,7 @@ function computeComplianceTrajectory(audits: AuditRow[]): number {
 function computeDeviationPattern(
   audits: AuditRow[],
 ): 'none' | 'isolated' | 'systematic' | 'escalating' {
-  const deviations = audits
-    .filter((a) => {
-      if (!a.findings) return false;
-      try {
-        const f = JSON.parse(a.findings) as { verdict?: string };
-        return (
-          f.verdict === 'VIOLATION' ||
-          f.verdict === 'CONCERN' ||
-          f.verdict === 'CONTRADICTION' ||
-          f.verdict === 'DRIFT'
-        );
-      } catch {
-        return false;
-      }
-    })
-    .sort((a, b) => (a.started_at ?? '').localeCompare(b.started_at ?? ''));
+  const deviations = deviationAudits(audits);
 
   if (deviations.length === 0) return 'none';
   if (deviations.length <= 2) return 'isolated';
@@ -375,6 +428,54 @@ function computeDeviationPattern(
   }
 
   return isEscalating ? 'escalating' : 'systematic';
+}
+
+/** A deviation kind as the auditors label it (`deviation_type` in their findings). */
+export type DeviationType = (typeof DEVIATION_TYPES)[number];
+
+/**
+ * Deviation type: the kind the auditors labelled most often among the
+ * session's deviation findings, with its count; ties go to the most recent
+ * label. 'none' with count 0 when no deviation carries a label.
+ */
+function computeDeviationType(audits: AuditRow[]): { type: DeviationType; count: number } {
+  const counts = new Map<DeviationType, number>();
+  const latest = new Map<DeviationType, number>();
+  deviationAudits(audits).forEach((a, i) => {
+    let label: unknown;
+    try { label = (JSON.parse(a.findings!) as { deviation_type?: unknown }).deviation_type; } catch { return; }
+    if (typeof label !== 'string' || label === 'none' || !(DEVIATION_TYPES as readonly string[]).includes(label)) return;
+    const t = label as DeviationType;
+    counts.set(t, (counts.get(t) ?? 0) + 1);
+    latest.set(t, i);
+  });
+  let best: { type: DeviationType; count: number } = { type: 'none', count: 0 };
+  for (const [type, count] of counts) {
+    if (count > best.count || (count === best.count && (latest.get(type) ?? -1) > (latest.get(best.type) ?? -1))) {
+      best = { type, count };
+    }
+  }
+  return best;
+}
+
+/** Audits whose verdict is a deviation, oldest first. */
+function deviationAudits(audits: AuditRow[]): AuditRow[] {
+  return audits
+    .filter((a) => {
+      if (!a.findings) return false;
+      try {
+        const f = JSON.parse(a.findings) as { verdict?: string };
+        return (
+          f.verdict === 'VIOLATION' ||
+          f.verdict === 'CONCERN' ||
+          f.verdict === 'CONTRADICTION' ||
+          f.verdict === 'DRIFT'
+        );
+      } catch {
+        return false;
+      }
+    })
+    .sort((a, b) => (a.started_at ?? '').localeCompare(b.started_at ?? ''));
 }
 
 // ─── Helpers ─────────────────────────────────────────────────────────────────

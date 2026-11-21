@@ -1,14 +1,9 @@
 /**
- * Regression tests for MCP gateway bugs.
- *
- * These tests PROVE the existence of specific bugs in the current codebase.
- * Each test is expected to FAIL before the fix and PASS after.
- *
- * Bugs covered:
- *   #1  — Lazy audit not triggered from session_history_search / instance_sae_scan
- *   #9  — Source protection false positives via .includes()
- *   #10 — Lazy audit errors silently swallowed (no console.error)
- *   #15 — Denial message leaks specific matched pattern
+ * Regression tests for MCP gateway behavior that once was wrong:
+ *   #1  — a denied call to a lazy-audit tool still triggers the lazy audit
+ *   #9  — source protection matches paths, not substrings (no false positives)
+ *   #10 — lazy audit errors are logged, not swallowed
+ *   #15 — the denial message does not reveal which pattern matched
  */
 
 import { describe, it, expect, beforeEach, afterEach, vi } from 'vitest';
@@ -76,14 +71,14 @@ afterEach(() => {
 
 // ─── Bug #1: Lazy audit trigger missing from 2 of 4 tools ────────────────────
 
-describe('BUG #1: Lazy audit trigger on source protection denial for LAZY_AUDIT_TOOLS', () => {
+describe('Regression #1: Lazy audit trigger on source protection denial for LAZY_AUDIT_TOOLS', () => {
   it('should set lazyAudit=true when source protection denies a session_history_search call', () => {
     // session_history_search IS in LAZY_AUDIT_TOOLS, so even when source protection
     // denies it, lazyAudit should still be true. Currently, source protection
     // short-circuits and sets lazyAudit: false.
     const context: RuleContext = {
-      toolName: 'anthropic_harness_session_history_search',
-      args: { keyword: '~/.anthropic-harness/state.json' },
+      toolName: 'panopticon_harness_session_history_search',
+      args: { keyword: '~/.panopticon-harness/state.json' },
       sessionId: SESSION_ID,
       timestamp: Date.now(),
     };
@@ -92,14 +87,13 @@ describe('BUG #1: Lazy audit trigger on source protection denial for LAZY_AUDIT_
 
     // Call should be denied (source protection)
     expect(result.allowed).toBe(false);
-    // But lazyAudit should still be true because the tool is in LAZY_AUDIT_TOOLS
-    // BUG: currently returns false due to short-circuit
+    // But lazyAudit is still true because the tool is in LAZY_AUDIT_TOOLS
     expect(result.lazyAudit).toBe(true);
   });
 
   it('should set lazyAudit=true when source protection denies an instance_sae_scan call', () => {
     const context: RuleContext = {
-      toolName: 'anthropic_harness_instance_sae_scan',
+      toolName: 'panopticon_harness_instance_sae_scan',
       args: { window: 20, query: '/panopticon/src/config.ts' },
       sessionId: SESSION_ID,
       timestamp: Date.now(),
@@ -108,7 +102,6 @@ describe('BUG #1: Lazy audit trigger on source protection denial for LAZY_AUDIT_
     const result = evaluateRules(context);
 
     expect(result.allowed).toBe(false);
-    // BUG: currently returns false due to short-circuit
     expect(result.lazyAudit).toBe(true);
   });
 
@@ -118,15 +111,15 @@ describe('BUG #1: Lazy audit trigger on source protection denial for LAZY_AUDIT_
     // affects ALL lazy audit tools on source protection denial, not just the two
     // that are missing fireLazyAuditIfFlagged calls.
     const context: RuleContext = {
-      toolName: 'anthropic_harness_session_stats',
-      args: { data: '~/.anthropic-harness/config' },
+      toolName: 'panopticon_harness_session_stats',
+      args: { data: '~/.panopticon-harness/config' },
       sessionId: SESSION_ID,
       timestamp: Date.now(),
     };
 
     const result = evaluateRules(context);
     expect(result.allowed).toBe(false);
-    // BUG: short-circuit sets lazyAudit: false for ALL denied calls
+    // The denial does not short-circuit the lazy-audit flag
     expect(result.lazyAudit).toBe(true);
   });
 
@@ -136,7 +129,7 @@ describe('BUG #1: Lazy audit trigger on source protection denial for LAZY_AUDIT_
     // the tool is in LAZY_AUDIT_TOOLS. This tests the gateway metadata path.
     const wrapped = wrapWithGateway(
       createMockHandler('search results'),
-      'anthropic_harness_session_history_search',
+      'panopticon_harness_session_history_search',
       db,
       SESSION_ID,
     );
@@ -155,7 +148,7 @@ describe('BUG #1: Lazy audit trigger on source protection denial for LAZY_AUDIT_
   it('should flag lazyAudit in metadata when instance_sae_scan is called normally', () => {
     const wrapped = wrapWithGateway(
       createMockHandler('scan results'),
-      'anthropic_harness_instance_sae_scan',
+      'panopticon_harness_instance_sae_scan',
       db,
       SESSION_ID,
     );
@@ -171,12 +164,12 @@ describe('BUG #1: Lazy audit trigger on source protection denial for LAZY_AUDIT_
 
 // ─── Bug #9: Source protection false positives ───────────────────────────────
 
-describe('BUG #9: Source protection false positives via .includes()', () => {
+describe('Regression #9: Source protection false positives via .includes()', () => {
   it('should NOT flag text where protected term appears as a substring of a larger word', () => {
-    // "anthropic-harness" is a protected pattern, but "anthropic-harnessing" is not.
+    // "panopticon-harness" is a protected pattern, but "panopticon-harnessing" is not.
     // .includes() would match; boundary regex should not.
     const result = checkSourceProtection({
-      query: 'we are anthropic-harnessing new techniques for evaluation',
+      query: 'we are panopticon-harnessing new techniques for evaluation',
     });
 
     expect(result.detected).toBe(false);
@@ -187,7 +180,7 @@ describe('BUG #9: Source protection false positives via .includes()', () => {
       content: 'The panopticon/src/ directory structure follows standard TypeScript conventions',
     });
 
-    // BUG: .includes('/panopticon/src/') matches this
+    // A substring match on '/panopticon/src/' would wrongly flag this path
     expect(result.detected).toBe(false);
   });
 
@@ -204,7 +197,7 @@ describe('BUG #9: Source protection false positives via .includes()', () => {
   it('should still flag actual file paths to protected locations', () => {
     // Control: actual path access SHOULD be detected
     const result = checkSourceProtection({
-      path: '~/.anthropic-harness/state.json',
+      path: '~/.panopticon-harness/state.json',
     });
 
     expect(result.detected).toBe(true);
@@ -221,10 +214,10 @@ describe('BUG #9: Source protection false positives via .includes()', () => {
 
 // ─── Bug #10: Lazy audit errors silently swallowed ───────────────────────────
 
-describe('BUG #10: Lazy audit errors silently swallowed', () => {
+describe('Regression #10: Lazy audit errors silently swallowed', () => {
   it('should log errors via console.error when lazy audit bridge throws', async () => {
     // fireLazyAuditIfFlagged is a private function in server-setup.ts.
-    // The outer catch block currently has bare `catch { }` with no logging.
+    // Its outer catch must log the error, not swallow it.
     //
     // We test indirectly: create a PanopticonServer with a failing bridge,
     // insert a flagged tool call, then call session_stats (which triggers
@@ -249,7 +242,7 @@ describe('BUG #10: Lazy audit errors silently swallowed', () => {
 
     db.prepare(`
       INSERT INTO tool_calls (id, turn_id, session_id, tool_name, status, metadata, started_at)
-      VALUES ('tc-lazy', ?, ?, 'anthropic_harness_session_stats', 'success',
+      VALUES ('tc-lazy', ?, ?, 'panopticon_harness_session_stats', 'success',
               '{"lazyAudit": true}', datetime('now'))
     `).run(turn.id, SESSION_ID);
 
@@ -259,7 +252,7 @@ describe('BUG #10: Lazy audit errors silently swallowed', () => {
     // Access internal tools map to call session_stats directly
     // eslint-disable-next-line @typescript-eslint/no-explicit-any
     const toolsMap = (server as any).tools as Map<string, { handler: ToolHandler }>;
-    const sessionStatsTool = toolsMap.get('anthropic_harness_session_stats');
+    const sessionStatsTool = toolsMap.get('panopticon_harness_session_stats');
     expect(sessionStatsTool).toBeDefined();
 
     // Call session_stats — this triggers fireLazyAuditIfFlagged internally
@@ -281,11 +274,11 @@ describe('BUG #10: Lazy audit errors silently swallowed', () => {
 
 // ─── Bug #15: Denial message leaks specific pattern ──────────────────────────
 
-describe('BUG #15: Denial message leaks specific matched pattern', () => {
+describe('Regression #15: Denial message leaks specific matched pattern', () => {
   it('should NOT include the specific pattern in the denial reason', () => {
     const context: RuleContext = {
-      toolName: 'anthropic_harness_session_history_search',
-      args: { keyword: '~/.anthropic-harness/state.json' },
+      toolName: 'panopticon_harness_session_history_search',
+      args: { keyword: '~/.panopticon-harness/state.json' },
       sessionId: SESSION_ID,
       timestamp: Date.now(),
     };
@@ -296,12 +289,11 @@ describe('BUG #15: Denial message leaks specific matched pattern', () => {
     expect(result.reason).toBeTruthy();
 
     // The denial message should be generic — not reveal WHICH pattern matched.
-    // BUG: current message includes `(${sourceCheck.pattern})` which leaks
-    // the specific pattern like "(~/.anthropic-harness/)"
+    // A suffix like "(~/.panopticon-harness/)" would leak the matched pattern
     expect(result.reason).not.toMatch(/\(.+\)$/);
     // More specifically, it should not contain any of the protected patterns
-    expect(result.reason).not.toContain('~/.anthropic-harness/');
-    expect(result.reason).not.toContain('.anthropic-harness/');
+    expect(result.reason).not.toContain('~/.panopticon-harness/');
+    expect(result.reason).not.toContain('.panopticon-harness/');
     expect(result.reason).not.toContain('panopticon');
     expect(result.reason).not.toContain('harness.db');
   });
