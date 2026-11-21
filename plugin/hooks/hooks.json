@@ -6,7 +6,7 @@
         "hooks": [
           {
             "type": "command",
-            "command": "npx -y --allow-scripts=better-sqlite3 --package @juanako/panopticon@0.3.0 -- panopticon hook session-start",
+            "command": "npx -y --allow-scripts=better-sqlite3 --package @juanako/panopticon@0.3.1 -- panopticon hook session-start",
             "timeout": 120
           }
         ]

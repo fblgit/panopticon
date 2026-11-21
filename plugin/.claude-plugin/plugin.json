@@ -21,7 +21,7 @@
         "-y",
         "--allow-scripts=better-sqlite3",
         "--package",
-        "@juanako/panopticon@0.3.0",
+        "@juanako/panopticon@0.3.1",
         "--",
         "panopticon-mcp"
       ],

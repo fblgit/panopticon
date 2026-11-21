@@ -15,7 +15,7 @@ Requires **Node.js ≥ 24.21.0** and the `claude` CLI on `PATH`.
 /plugin install panopticon@fblgit-claude-marketplace
 ```
 
-The marketplace installation requires read access to the Panopticon GitHub repository. For the shell commands below, install the CLI with `npm install -g --allow-scripts=better-sqlite3 @juanako/panopticon`.
+The plugin source is in a private GitHub repository. Git needs HTTPS credentials for an account with read access. If you use GitHub CLI, run `gh auth setup-git` after signing in. For the shell commands below, install the CLI with `npm install -g --allow-scripts=better-sqlite3 @juanako/panopticon`.
 
 The plugin is hooks plus the `panopticon-harness` MCP server. Both run `@juanako/panopticon` from npm through `npx`, so you need no clone and no build.
 
