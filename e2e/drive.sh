@@ -139,7 +139,7 @@ count() { q "$@" | head -1 | jq -r 'to_entries[0].value'; }
 # panopticon <args>: the published CLI, run in the project dir.
 panopticon() {
   docker exec -w /root/work "$T" npx -y --allow-scripts=better-sqlite3 \
-    --package @juanako/panopticon@0.3.0 -- panopticon "$@"
+    --package @juanako/panopticon@0.3.1 -- panopticon "$@"
 }
 
 FAILS=0

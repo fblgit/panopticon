@@ -16,7 +16,7 @@ As a plugin, inside Claude Code:
 /plugin install panopticon@fblgit-claude-marketplace
 ```
 
-The marketplace installation requires read access to the Panopticon GitHub repository. For the shell commands below, install the CLI with `npm install -g --allow-scripts=better-sqlite3 @juanako/panopticon`.
+The plugin source is in a private GitHub repository. Git needs HTTPS credentials for an account with read access. If you use GitHub CLI, run `gh auth setup-git` after signing in. For the shell commands below, install the CLI with `npm install -g --allow-scripts=better-sqlite3 @juanako/panopticon`.
 
 Or without the plugin, per project:
 
@@ -28,7 +28,8 @@ panopticon setup-project
 
 ## 3. First session
 
-Start Claude Code. The first session sets up the token and the daemon and says *"first-time setup done … Start a new Claude Code session"*. Start a new one: from now on every session is recorded.
+- **Fresh plugin install:** Start Claude Code. When the setup hook asks you to start a new session, do so to begin recording.
+- **After `panopticon setup-project`:** Start Claude Code in the configured project. Setup already saved the token, so recording begins in this session.
 
 ```bash
 panopticon status
