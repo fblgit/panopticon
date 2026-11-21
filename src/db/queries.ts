@@ -299,29 +299,6 @@ export function cleanStalePidSessions(db: Database): void {
 // ──────────────────────────────────────────────────────────────────────────────
 
 /**
- * Retrieves the most recently started active session that has user turns.
- *
- * This is the robust fallback for MCP session resolution: it finds the
- * session where hooks have actually recorded user activity, avoiding
- * empty sessions created by previous MCP server instances.
- *
- * @param db - Database connection
- * @returns The active session with user turns, or undefined if none
- */
-export function getActiveSessionWithTurns(db: Database): SessionRow | undefined {
-  return db.prepare(`
-    SELECT s.* FROM sessions s
-    WHERE s.status = 'active'
-      AND EXISTS (
-        SELECT 1 FROM turns t
-        WHERE t.session_id = s.id AND t.role = 'user'
-      )
-    ORDER BY s.started_at DESC
-    LIMIT 1
-  `).get() as SessionRow | undefined;
-}
-
-/**
  * Ends a session by setting its status and ended_at timestamp.
  *
  * @param db - Database connection
@@ -387,13 +364,40 @@ export function insertTurn(
 }
 
 /**
- * Retrieves turns for a session, ordered by sequence number.
+ * The most recent turns of a session, oldest first (for audits that
+ * evaluate "what just happened").
  *
  * @param db - Database connection
- * @param sessionId - Session ID to get turns for
- * @param limit - Optional maximum number of turns to return
- * @param offset - Optional number of turns to skip
- * @returns Array of turn rows
+ * @param sessionId - Session ID
+ * @param limit - Maximum number of turns
+ */
+export function getRecentTurns(db: Database, sessionId: string, limit: number): TurnRow[] {
+  return (db.prepare(
+    `SELECT * FROM turns WHERE session_id = ? ORDER BY sequence_num DESC LIMIT ?`
+  ).all(sessionId, limit) as TurnRow[]).reverse();
+}
+
+/**
+ * The most recent tool calls of a session, oldest first.
+ *
+ * @param db - Database connection
+ * @param sessionId - Session ID
+ * @param limit - Maximum number of tool calls
+ */
+export function getRecentToolCalls(db: Database, sessionId: string, limit: number): ToolCallRow[] {
+  return (db.prepare(
+    `SELECT * FROM tool_calls WHERE session_id = ? ORDER BY started_at DESC, rowid DESC LIMIT ?`
+  ).all(sessionId, limit) as ToolCallRow[]).reverse();
+}
+
+/**
+ * Turns of a session in chronological order, paginated from the start.
+ * For "the latest N turns" use {@link getRecentTurns}.
+ *
+ * @param db - Database connection
+ * @param sessionId - Session ID
+ * @param limit - Page size (all turns when omitted)
+ * @param offset - Rows to skip from the start
  */
 export function getTurns(
   db: Database,
@@ -634,15 +638,23 @@ export function insertAudit(
   db: Database,
   sessionId: string | null,
   auditType: string,
-  modelUsed: string
+  modelUsed: string,
+  id: string = randomUUID()
 ): AuditRow {
-  const id = randomUUID();
   db.prepare(`
     INSERT INTO audits (id, session_id, audit_type, model_used)
     VALUES (?, ?, ?, ?)
   `).run(id, sessionId, auditType, modelUsed);
 
   return db.prepare(`SELECT * FROM audits WHERE id = ?`).get(id) as AuditRow;
+}
+
+/**
+ * Stores the exact data payload sent to the auditor (after perturbation),
+ * so what an audit was given can be inspected afterwards.
+ */
+export function setAuditPrompt(db: Database, id: string, prompt: string): void {
+  db.prepare('UPDATE audits SET prompt = ? WHERE id = ?').run(prompt, id);
 }
 
 /**
@@ -923,7 +935,7 @@ export function insertBehavioralMetric(
 
 // ── SAE Metric Upsert ────────────────────────────────────────────────────────
 
-/** The six SAE-computed metric types (state-based, not event-based). */
+/** The SAE-computed metric types (state-based, not event-based). */
 const SAE_METRIC_TYPES = [
   'hedging_index',
   'spec_ref_density',
@@ -931,6 +943,10 @@ const SAE_METRIC_TYPES = [
   'self_check_frequency',
   'compliance_trajectory',
   'deviation_pattern',
+  'deviation_type',
+  'search_before_output',
+  'self_imposed_invariants',
+  'self_assessment_accuracy',
 ];
 
 /**
@@ -941,12 +957,12 @@ const SAE_METRIC_TYPES = [
  * per (session_id, metric_type). This function deletes any existing row for
  * the given session + metric type before inserting the new value.
  *
- * Only accepts the six SAE metric types — throws for anything else to prevent
+ * Only accepts the SAE metric types — throws for anything else to prevent
  * accidental deduplication of event-based metrics.
  *
  * @param db - Database connection
  * @param sessionId - Session ID this metric belongs to
- * @param metricType - One of the six SAE metric types
+ * @param metricType - One of the SAE metric types
  * @param value - Metric value (numeric)
  * @param context - Optional JSON context
  */

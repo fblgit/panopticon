@@ -1,30 +1,75 @@
 /**
- * CLI Subprocess Lifecycle Manager — Auditor Bridge (D3).
+ * CLI Subprocess Lifecycle Manager — Auditor Bridge.
  *
  * Spawns `claude` CLI subprocesses for audit evaluations.
  * Owns subprocess lifecycle, semaphore, output parsing, and retry logic.
  *
  * The bridge is **type-agnostic**: it doesn't know audit types, just executes
- * requests. The caller (D7 engine) provides fully composed prompts & schemas.
+ * requests. The caller (the audit engine or the MCP server) provides fully composed prompts & schemas.
  *
  * @module audit/bridge
  */
 
 import { execFile, type ExecFileException } from 'node:child_process';
+import { existsSync } from 'node:fs';
+import { dirname, join } from 'node:path';
+import { fileURLToPath } from 'node:url';
 import { log } from '../logger.js';
 
 const slog = log.child('audit:bridge');
+
+// ─── Inference Cost Logging ──────────────────────────────────────────────────
+
+/** How a single `claude` subprocess invocation ended. */
+export type InferenceOutcome =
+  | 'ok'
+  | 'cli_error'
+  | 'non_structured'
+  | 'unparseable'
+  | 'timeout'
+  | 'crash';
+
+/**
+ * Record one `claude` subprocess invocation and its cost.
+ *
+ * Called exactly once per spawn (including retries), whatever the outcome,
+ * so every billed inference shows up. `cost=unknown` means the CLI produced
+ * no cost figure (timeout/crash/unparseable output).
+ *
+ * It is logged like every other line: the daemon's stderr is daemon.log, and
+ * the MCP server appends its log lines to daemon.log (see logToFile).
+ */
+export function logInference(
+  request: AuditRequest,
+  outcome: InferenceOutcome,
+  durationMs: number,
+  costUsd: number | undefined,
+  modelUsage?: Record<string, { costUSD?: number }>,
+): void {
+  const cost = costUsd === undefined ? 'unknown' : `$${costUsd.toFixed(6)}`;
+  const models = modelUsage && Object.keys(modelUsage).length > 0
+    ? Object.entries(modelUsage)
+      .map(([name, usage]) => `${name}:$${(usage.costUSD ?? 0).toFixed(6)}`)
+      .join(',')
+    : '-';
+  const msg =
+    `inference audit=${request.id} session=${request.sessionId ?? '-'} ` +
+    `type=${request.type} agent=${request.agentName} model=${request.model} ` +
+    `outcome=${outcome} duration=${durationMs}ms cost=${cost} models=${models}`;
+
+  slog.info(msg);
+}
 
 // ─── Types ───────────────────────────────────────────────────────────────────
 
 /**
  * Request descriptor for a single audit invocation.
- * Built by the D7 engine; consumed by the bridge.
+ * Built by the audit engine or the MCP server; consumed by the bridge.
  */
 export interface AuditRequest {
   /** Audit record ID (already persisted in DB by the caller). */
   id: string;
-  /** Audit type from D7's taxonomy. Bridge is type-agnostic. */
+  /** Audit type. The bridge is type-agnostic. */
   type: string;
   /** Model tier to use for this audit. */
   model: 'haiku' | 'sonnet' | 'opus';
@@ -40,6 +85,8 @@ export interface AuditRequest {
   maxRetries?: number;
   /** Project directory for agent file discovery (cwd for subprocess). */
   projectDir?: string;
+  /** Session this audit is attributed to (for cost logging). */
+  sessionId?: string;
 }
 
 /**
@@ -136,6 +183,8 @@ export interface AuditBridge {
     timeoutMs: number,
     agentName?: string,
     projectDir?: string,
+    /** Session being audited, for cost logging. */
+    sessionId?: string,
   ): Promise<AuditBridgeResult>;
 }
 
@@ -144,9 +193,15 @@ export interface AuditBridge {
 /**
  * Environment variables set on every auditor subprocess.
  * Keeps invocations clean, cheap, and side-effect-free.
+ *
+ * Safe mode disables the user's plugins, hooks, MCP servers, skills and
+ * CLAUDE.md, so the auditor can't load Panopticon itself (its hooks would
+ * record the auditor as a session, and its tools would tempt it to call
+ * them). Unlike `--bare` / `CLAUDE_CODE_SIMPLE`, safe mode keeps normal
+ * auth, so audits work with a Claude subscription login, not only an API key.
  */
-const AUDIT_ENV: Record<string, string> = {
-  CLAUDE_CODE_SIMPLE: 'true',
+export const AUDIT_ENV: Record<string, string> = {
+  CLAUDE_CODE_SAFE_MODE: '1',
   CLAUDE_CODE_DISABLE_CLAUDE_MDS: 'true',
   CLAUDE_CODE_EFFORT_LEVEL: 'low',
   DISABLE_TELEMETRY: 'true',
@@ -220,19 +275,46 @@ export function createSemaphore(maxSlots: number): Semaphore {
 
 // ─── CLI Argument Builder ────────────────────────────────────────────────────
 
+/** Directory holding the audit agent prompts shipped with this package. */
+export const BUNDLED_AGENTS_DIR: string = join(
+  dirname(fileURLToPath(import.meta.url)),
+  'agents',
+);
+
+/** Agent names are plain file stems; anything else is never resolved to a path. */
+const SAFE_AGENT_NAME = /^[A-Za-z0-9_-]+$/;
+
+/**
+ * Decide how the subprocess loads the audit system prompt.
+ *
+ * The prompt bundled with the package is passed with `--system-prompt-file`.
+ * Auditors run in safe mode (see {@link AUDIT_ENV}), which disables custom
+ * agents, so `--agent <name>` is only a last resort for names with no
+ * bundled prompt and will normally fail with a CLI error.
+ */
+export function resolveAgentArgs(agentName: string): string[] {
+  if (!SAFE_AGENT_NAME.test(agentName)) {
+    return ['--agent', agentName];
+  }
+  const bundled = join(BUNDLED_AGENTS_DIR, `${agentName}.md`);
+  if (existsSync(bundled)) {
+    return ['--system-prompt-file', bundled];
+  }
+  return ['--agent', agentName];
+}
+
 /**
  * Construct the CLI argument array for a `claude` subprocess invocation.
  *
- * Uses `--agent <name>` to load the audit system prompt from the
- * installed agent file, and `-p <data>` for the dynamic data payload only.
+ * Loads the audit system prompt via {@link resolveAgentArgs}, and passes
+ * `-p <data>` for the dynamic data payload only.
  *
  * @param request - The audit request descriptor.
  * @returns Array of string arguments for `execFile`.
  */
 export function buildCliArgs(request: AuditRequest): string[] {
   const args: string[] = [
-    '--agent',
-    request.agentName,
+    ...resolveAgentArgs(request.agentName),
     '-p',
     request.dataPayload,
     '--output-format',
@@ -384,11 +466,13 @@ async function runWithRetry(
 function isRetryableParseFailure(result: AuditResult): boolean {
   if (result.success) return false;
   const err = result.error ?? '';
-  // Retry on output-parsing issues, not on subprocess crashes or timeouts
+  // Retry when the auditor gave no usable output (unparseable, or its one
+  // turn ended without one: error_max_turns), not on crashes or timeouts.
   return (
     err.includes('Failed to parse') ||
     err.includes('Non-structured response') ||
-    err.includes('not a JSON object')
+    err.includes('not a JSON object') ||
+    err.includes('(error_max_turns)')
   );
 }
 
@@ -420,7 +504,17 @@ function spawnAndParse(request: AuditRequest, timeoutMs: number): Promise<AuditR
     delete env[key];
   }
 
-  return new Promise<AuditResult>((resolve) => {
+  return new Promise<AuditResult>((settle) => {
+    // Every exit path goes through here so each spawn is cost-logged once.
+    const resolve = (
+      result: AuditResult,
+      outcome: InferenceOutcome,
+      modelUsage?: Record<string, { costUSD?: number }>,
+    ): void => {
+      logInference(request, outcome, result.durationMs, result.costUsd, modelUsage);
+      settle(result);
+    };
+
     execFile(
       'claude',
       args,
@@ -445,7 +539,7 @@ function spawnAndParse(request: AuditRequest, timeoutMs: number): Promise<AuditR
               durationMs,
               model: request.model,
               retryCount: 0,
-            });
+            }, 'timeout');
             return;
           }
 
@@ -459,7 +553,7 @@ function spawnAndParse(request: AuditRequest, timeoutMs: number): Promise<AuditR
               durationMs,
               model: request.model,
               retryCount: 0,
-            });
+            }, 'crash');
             return;
           }
           // Non-zero exit but stdout present: fall through to parse
@@ -475,7 +569,7 @@ function spawnAndParse(request: AuditRequest, timeoutMs: number): Promise<AuditR
             durationMs,
             model: request.model,
             retryCount: 0,
-          });
+          }, 'unparseable');
           return;
         }
 
@@ -492,7 +586,7 @@ function spawnAndParse(request: AuditRequest, timeoutMs: number): Promise<AuditR
             costUsd,
             model: request.model,
             retryCount: 0,
-          });
+          }, 'cli_error', typed.modelUsage);
           return;
         }
 
@@ -518,12 +612,11 @@ function spawnAndParse(request: AuditRequest, timeoutMs: number): Promise<AuditR
             costUsd,
             model: request.model,
             retryCount: 0,
-          });
+          }, 'non_structured', typed.modelUsage);
           return;
         }
 
-        // Success
-        slog.info(`${request.type} completed ${durationMs}ms cost=$${String(costUsd ?? 0)}`);
+        // Success (cost is logged by resolve → logInference)
         resolve({
           success: true,
           output,
@@ -532,7 +625,7 @@ function spawnAndParse(request: AuditRequest, timeoutMs: number): Promise<AuditR
           costUsd,
           model: request.model,
           retryCount: 0,
-        });
+        }, 'ok', typed.modelUsage);
       },
     );
   });

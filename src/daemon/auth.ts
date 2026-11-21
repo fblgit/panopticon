@@ -3,7 +3,7 @@
  *
  * Provides token generation, timing-safe validation, and persistent
  * token loading from the config file. Tokens are 32-byte random hex
- * strings stored in `~/.anthropic-harness/config.json`.
+ * strings stored in `~/.panopticon-harness/config.json`.
  *
  * @module daemon/auth
  */

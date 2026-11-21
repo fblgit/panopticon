@@ -1,0 +1,33 @@
+{
+  "name": "panopticon",
+  "description": "Panopticon Harness for Anthropic Claude: records sessions, checks the agent against your invariants with blind audits, and can end a session and brief its successor, through a local daemon",
+  "author": {
+    "name": "fblgit"
+  },
+  "license": "MIT",
+  "homepage": "https://github.com/fblgit/panopticon",
+  "repository": "https://github.com/fblgit/panopticon",
+  "keywords": [
+    "oversight",
+    "audit",
+    "mcp",
+    "hooks",
+    "invariants"
+  ],
+  "mcpServers": {
+    "panopticon-harness": {
+      "command": "npx",
+      "args": [
+        "-y",
+        "--allow-scripts=better-sqlite3",
+        "--package",
+        "@juanako/panopticon@0.3.0",
+        "--",
+        "panopticon-mcp"
+      ],
+      "env": {
+        "PANOPTICON_PROVIDER": "default"
+      }
+    }
+  }
+}

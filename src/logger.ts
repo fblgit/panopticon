@@ -1,8 +1,8 @@
 /**
  * Centralized logging for Panopticon.
  *
- * All output goes to stderr (captured by daemon.log for the daemon process,
- * visible in MCP server stderr for the stdio process).
+ * All output goes to stderr (captured by daemon.log for the daemon process)
+ * and, after logToFile(), also to that file (the MCP server: daemon.log).
  *
  * Log levels: DEBUG < INFO < WARN < ERROR
  * Default level: INFO (override via PANOPTICON_LOG_LEVEL env var)
@@ -20,6 +20,8 @@
  *
  * @module logger
  */
+
+import { openSync, writeSync, closeSync } from 'node:fs';
 
 export type LogLevel = 'DEBUG' | 'INFO' | 'WARN' | 'ERROR';
 
@@ -42,11 +44,38 @@ function shouldLog(level: LogLevel): boolean {
   return LEVEL_ORDER[level] >= LEVEL_ORDER[currentLevel];
 }
 
+/** Extra log file (append), for a process whose stderr no file keeps. */
+let fileFd: number | null = null;
+
+/**
+ * Also append every log line to `path`. The daemon's stderr already goes to
+ * daemon.log; the MCP server's stderr only reaches Claude Code's own MCP
+ * logs, so the MCP server appends its lines to daemon.log this way: one log
+ * for the operator.
+ */
+export function logToFile(path: string): void {
+  if (fileFd !== null) {
+    try { closeSync(fileFd); } catch { /* already closed */ }
+    fileFd = null;
+  }
+  try {
+    fileFd = openSync(path, 'a', 0o600);
+  } catch (err) {
+    process.stderr.write(`[logger] cannot open ${path}: ${err instanceof Error ? err.message : String(err)}\n`);
+  }
+}
+
 function write(level: LogLevel, tag: string | null, msg: string): void {
   if (!shouldLog(level)) return;
   const ts = new Date().toISOString();
   const tagStr = tag ? ` [${tag}]` : '';
-  process.stderr.write(`[${ts}] [${level}]${tagStr} ${msg}\n`);
+  const line = `[${ts}] [${level}]${tagStr} ${msg}\n`;
+  process.stderr.write(line);
+  if (fileFd !== null) {
+    // Several processes share the file: each line names its process.
+    const fileLine = `[${ts}] [${level}] [pid ${process.pid}]${tagStr} ${msg}\n`;
+    try { writeSync(fileFd, fileLine); } catch { /* the stderr copy stands */ }
+  }
 }
 
 export interface Logger {

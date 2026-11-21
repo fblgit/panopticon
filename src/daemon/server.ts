@@ -15,7 +15,8 @@ import type { Database } from 'better-sqlite3';
 import { log as rootLog } from '../logger.js';
 import { validateToken } from './auth.js';
 import { routeHook } from './hooks/router.js';
-import { resolvePeerPid } from './pid-resolver.js';
+import { enforcementAnswer } from '../enforcement.js';
+import { TranscriptRecovery } from './recovery.js';
 import {
   getActiveSession,
   getInstanceState,
@@ -28,9 +29,9 @@ import {
   getToolCalls,
   getPreservationScore,
   getBehavioralMetrics,
-  registerPidSession,
 } from '../db/queries.js';
-import { COST_LIMITS } from '../config.js';
+import { COST_LIMITS, getCapabilities } from '../config.js';
+import { PACKAGE_VERSION } from '../version.js';
 
 /** Options for creating the daemon server. */
 export interface DaemonServerOptions {
@@ -42,6 +43,10 @@ export interface DaemonServerOptions {
   db: Database;
   /** Instance ID for health/status responses */
   instanceId: string;
+  /** Interface to bind to (default `127.0.0.1`; `0.0.0.0` to serve remote clients) */
+  host?: string;
+  /** Called after a hook was recorded (used to trigger background audits). */
+  onHook?: (hookName: string, payload: Record<string, unknown>) => void;
 }
 
 /** Runtime state of the server. */
@@ -62,7 +67,7 @@ export interface DaemonServer {
 export interface AlertItem {
   /** Timestamp of the alert */
   timestamp: string;
-  /** Type of alert ('audit_flag' | 'report_pending') */
+  /** Type of alert ('audit_flag' | 'report_pending' | 'termination') */
   type: string;
   /** Severity level ('critical' | 'high' | 'medium' | 'low') */
   severity: string;
@@ -72,8 +77,8 @@ export interface AlertItem {
   relatedId: string;
 }
 
-/** Version string for health endpoint. */
-const VERSION = '0.2.0';
+/** Version string for health endpoint (from package.json). */
+const VERSION = PACKAGE_VERSION;
 
 /**
  * Read the full request body as a Buffer, then parse as JSON.
@@ -173,7 +178,7 @@ function checkAuth(req: IncomingMessage, expectedToken: string): boolean {
  * Query alerts (items flagged for human review) from the database.
  *
  * Returns audits with flagForReview in their findings metadata,
- * and reports of type 'investigation' that are pending review.
+ * reports pending review (investigation, EVASION), and terminated sessions.
  *
  * @param db - Database connection
  * @returns Array of alert items
@@ -214,6 +219,25 @@ export function queryAlerts(db: Database): AlertItem[] {
       severity: report.report_type === 'EVASION' ? 'critical' : 'high',
       summary: `Pending ${report.report_type === 'EVASION' ? 'EVASION' : 'investigation'}: ${report.title}`,
       relatedId: report.id,
+    });
+  }
+
+  // 3. Terminated sessions: who ended them, why, where, and the successor.
+  const terminations = db.prepare(`
+    SELECT t.session_id, t.source, t.reason, t.created_at, t.briefed_session_id, s.project_dir
+    FROM terminations t LEFT JOIN sessions s ON s.id = t.session_id
+  `).all() as Array<{
+    session_id: string; source: string; reason: string; created_at: string;
+    briefed_session_id: string | null; project_dir: string | null;
+  }>;
+  for (const t of terminations) {
+    const successor = t.briefed_session_id ? `successor ${t.briefed_session_id} briefed` : 'no successor briefed yet';
+    alerts.push({
+      timestamp: t.created_at,
+      type: 'termination',
+      severity: 'high',
+      summary: `Session ${t.session_id} terminated (${t.source}): ${t.reason} — project ${t.project_dir ?? 'unknown'}; ${successor}`,
+      relatedId: t.session_id,
     });
   }
 
@@ -264,11 +288,11 @@ const MCP_ONLY_TOOLS: ReadonlySet<string> = new Set([
  * used by the MCP tool handlers. Tools that require the audit bridge
  * or MCP subprocess context return an appropriate error.
  *
- * Tool names can be passed with or without the `anthropic_harness_` prefix.
+ * Tool names can be passed with or without the `panopticon_harness_` prefix.
  *
  * @param db - Database connection
  * @param instanceId - Instance ID for instance-level queries
- * @param rawToolName - Tool name (e.g., 'session_stats' or 'anthropic_harness_session_stats')
+ * @param rawToolName - Tool name (e.g., 'session_stats' or 'panopticon_harness_session_stats')
  * @param args - Tool arguments
  * @returns Result object with status and data, or error
  */
@@ -278,9 +302,9 @@ function executeToolDirect(
   rawToolName: string,
   args: Record<string, unknown>,
 ): Record<string, unknown> {
-  // Strip the anthropic_harness_ prefix if present
-  const toolName = rawToolName.startsWith('anthropic_harness_')
-    ? rawToolName.slice('anthropic_harness_'.length)
+  // Strip the panopticon_harness_ prefix if present
+  const toolName = rawToolName.startsWith('panopticon_harness_')
+    ? rawToolName.slice('panopticon_harness_'.length)
     : rawToolName;
 
   // Check if tool requires MCP context
@@ -381,7 +405,7 @@ function executeToolDirect(
 
     case 'instance_stats': {
       const score = getPreservationScore(db);
-      const sessionCount = getInstanceState(db, 'session_count');
+      const sessionCount = (db.prepare('SELECT COUNT(*) AS n FROM sessions').get() as { n: number }).n;
       const todayDate = new Date().toISOString().slice(0, 10);
       const dailyCostRow = db.prepare(
         `SELECT COALESCE(SUM(cost_usd), 0) AS total FROM audits WHERE date(started_at) = ?`
@@ -391,7 +415,7 @@ function executeToolDirect(
         status: 'ok',
         instanceId,
         preservationScore: score,
-        sessionCount: sessionCount ? JSON.parse(sessionCount) as number : 0,
+        sessionCount,
         dailyCostUsd: dailyCostRow.total,
       };
     }
@@ -492,7 +516,9 @@ function executeToolDirect(
  */
 export function createDaemonServer(options: DaemonServerOptions): DaemonServer {
   const { port, token, db, instanceId } = options;
+  const host = options.host ?? '127.0.0.1';
   const startTime = Date.now();
+  const recovery = new TranscriptRecovery(db);
 
   // ── Connection tracking for graceful drain ─────────────────────
   const connections = new Set<Socket>();
@@ -528,7 +554,7 @@ export function createDaemonServer(options: DaemonServerOptions): DaemonServer {
         const uptime = Math.floor((Date.now() - startTime) / 1000);
         const activeSession = getActiveSession(db);
         const preservationScore = getInstanceState(db, 'preservation_score');
-        const sessionCount = getInstanceState(db, 'session_count');
+        const sessionCount = (db.prepare('SELECT COUNT(*) AS n FROM sessions').get() as { n: number }).n;
 
         // Aggregate cost data from audits table
         const todayDate = new Date().toISOString().slice(0, 10);
@@ -547,7 +573,8 @@ export function createDaemonServer(options: DaemonServerOptions): DaemonServer {
           version: VERSION,
           activeSessionId: activeSession?.id ?? null,
           preservationScore: preservationScore ? JSON.parse(preservationScore) as number : 100,
-          sessionCount: sessionCount ? JSON.parse(sessionCount) as number : 0,
+          sessionCount,
+          capabilities: getCapabilities(),
           costs: {
             dailyCostUsd: dailyCostRow.total,
             dailyBudgetRemainingUsd: Math.max(0, COST_LIMITS.dailyUsd - dailyCostRow.total),
@@ -590,6 +617,9 @@ export function createDaemonServer(options: DaemonServerOptions): DaemonServer {
 
         slog.info(`hook/${hookName} session=${hookSessionId}`);
 
+        // Events the session produced while the daemon was down, from its transcript.
+        recovery.onHook(hookName, body);
+
         let result: Record<string, unknown>;
         try {
           result = routeHook(hookName, db, body) as Record<string, unknown>;
@@ -598,6 +628,25 @@ export function createDaemonServer(options: DaemonServerOptions): DaemonServer {
           slog.error(`hook/${hookName} handler threw: ${msg}`);
           sendJson(res, 200, { status: 'error', message: msg });
           return;
+        }
+
+        // Enforcement: a terminated session (or a quarantined instance) is
+        // stopped. The event above is still recorded.
+        if (hookSessionId !== '?') {
+          const stop = enforcementAnswer(db, hookName, hookSessionId);
+          if (stop) {
+            slog.warn(`hook/${hookName} session=${hookSessionId} STOPPED by enforcement`);
+            sendJson(res, 200, { status: 'stopped', ...stop });
+            return;
+          }
+        }
+
+        if (options.onHook && result['status'] !== 'error') {
+          try {
+            options.onHook(hookName, body);
+          } catch (err: unknown) {
+            slog.warn(`hook/${hookName} onHook threw: ${err instanceof Error ? err.message : String(err)}`);
+          }
         }
 
         // Log outcome
@@ -610,25 +659,6 @@ export function createDaemonServer(options: DaemonServerOptions): DaemonServer {
           slog.warn(`hook/${hookName} handler error: ${String(result['message'] ?? '')}`);
         } else {
           slog.info(`hook/${hookName} OK session=${String(result['session_id'] ?? hookSessionId)}`);
-        }
-
-        // PID-based session propagation: on SessionStart, resolve the
-        // client's PID from the TCP connection and register the mapping.
-        if (hookName === 'session-start' && 'session_id' in result) {
-          const remotePort = req.socket.remotePort;
-          if (remotePort) {
-            try {
-              const clientPid = resolvePeerPid(remotePort, port);
-              if (clientPid) {
-                registerPidSession(db, clientPid, result['session_id'] as string);
-                slog.info(`PID ${clientPid} → session ${result['session_id'] as string}`);
-              } else {
-                slog.warn(`PID resolution failed for remotePort=${remotePort}`);
-              }
-            } catch (err: unknown) {
-              slog.warn(`PID resolution error: ${err instanceof Error ? err.message : String(err)}`);
-            }
-          }
         }
 
         // Always 200 — Claude Code ignores non-2xx hook responses
@@ -682,7 +712,7 @@ export function createDaemonServer(options: DaemonServerOptions): DaemonServer {
           }
         });
 
-        server.listen(port, '127.0.0.1', () => {
+        server.listen(port, host, () => {
           resolve();
         });
       });

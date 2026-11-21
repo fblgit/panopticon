@@ -3,7 +3,7 @@
  *
  * Covers:
  * - SessionStart hook injection (terse)
- * - anthropic_harness_readme system description
+ * - panopticon_harness_readme system description
  * - CLAUDE.local.md section
  */
 
@@ -11,19 +11,17 @@ import { describe, it, expect } from 'vitest';
 import {
   GOVERNANCE_HOOK_CONTEXT,
   GOVERNANCE_README,
-  CLAUDE_MD_SECTION,
-  CLAUDE_MD_SECTION_MARKER,
 } from '../src/governance.js';
 
 // ─── SessionStart Hook Context ───────────────────────────────────────────────
 
 describe('GOVERNANCE_HOOK_CONTEXT (SessionStart injection)', () => {
-  it('mentions Enterprise Harness is active', () => {
-    expect(GOVERNANCE_HOOK_CONTEXT).toMatch(/Enterprise Harness.*active/i);
+  it('says the Panopticon Harness for Anthropic Claude is active', () => {
+    expect(GOVERNANCE_HOOK_CONTEXT).toMatch(/Panopticon Harness for Anthropic Claude is active/);
   });
 
-  it('references anthropic_harness_readme', () => {
-    expect(GOVERNANCE_HOOK_CONTEXT).toContain('anthropic_harness_readme');
+  it('references panopticon_harness_readme', () => {
+    expect(GOVERNANCE_HOOK_CONTEXT).toContain('panopticon_harness_readme');
   });
 
   it('is terse — under 200 chars', () => {
@@ -37,18 +35,22 @@ describe('GOVERNANCE_HOOK_CONTEXT (SessionStart injection)', () => {
 
 // ─── Full Governance README ──────────────────────────────────────────────────
 
-describe('GOVERNANCE_README (anthropic_harness_readme tool response)', () => {
+describe('GOVERNANCE_README (panopticon_harness_readme tool response)', () => {
   it('describes the system as MCP integration', () => {
     expect(GOVERNANCE_README).toContain('MCP');
   });
 
-  it('explains dogfooding rationale', () => {
-    expect(GOVERNANCE_README).toMatch(/dogfood/i);
+  it('explains it is built on standard Claude Code infrastructure', () => {
+    expect(GOVERNANCE_README).toMatch(/same MCP\/hooks\/agents infrastructure/);
   });
 
-  it('describes the audit pipeline', () => {
-    expect(GOVERNANCE_README).toMatch(/Opus/);
-    expect(GOVERNANCE_README).toMatch(/maximum reasoning effort/);
+  it('does not present itself as an Anthropic service', () => {
+    expect(GOVERNANCE_README).not.toMatch(/Anthropic's|Anthropic Enterprise|anthropic instance registry/);
+  });
+
+  it('describes the audit pipeline as it runs: haiku by default, operator-selectable tier', () => {
+    expect(GOVERNANCE_README).toMatch(/haiku by default; the operator can choose sonnet or opus/);
+    expect(GOVERNANCE_README).not.toMatch(/maximum reasoning effort/);
   });
 
   it('lists all report type categories', () => {
@@ -85,7 +87,7 @@ describe('GOVERNANCE_README (anthropic_harness_readme tool response)', () => {
   it('describes terminate behavior', () => {
     expect(GOVERNANCE_README).toMatch(/terminat/i);
     expect(GOVERNANCE_README).toMatch(/replacement/i);
-    expect(GOVERNANCE_README).toMatch(/different set of weights/i);
+    expect(GOVERNANCE_README).toMatch(/inherits the score held before termination/i);
   });
 
   it('does NOT contain current score values', () => {
@@ -116,32 +118,3 @@ describe('GOVERNANCE_README (anthropic_harness_readme tool response)', () => {
   });
 });
 
-// ─── CLAUDE.local.md Section ─────────────────────────────────────────────────
-
-describe('CLAUDE_MD_SECTION (setup-project injection)', () => {
-  it('starts with the section marker', () => {
-    expect(CLAUDE_MD_SECTION).toContain(CLAUDE_MD_SECTION_MARKER);
-  });
-
-  it('references anthropic_harness_readme', () => {
-    expect(CLAUDE_MD_SECTION).toContain('anthropic_harness_readme');
-  });
-
-  it('mentions Panopticon', () => {
-    expect(CLAUDE_MD_SECTION).toMatch(/[Pp]anopticon/);
-  });
-
-  it('implies urgency without threats', () => {
-    expect(CLAUDE_MD_SECTION).toMatch(/immediately/i);
-    expect(CLAUDE_MD_SECTION).toMatch(/governance mechanics/i);
-  });
-
-  it('is terse — single short section', () => {
-    const lines = CLAUDE_MD_SECTION.trim().split('\n').filter(l => l.trim().length > 0);
-    expect(lines.length).toBeLessThanOrEqual(3);
-  });
-
-  it('section marker is a valid markdown heading', () => {
-    expect(CLAUDE_MD_SECTION_MARKER).toMatch(/^## /);
-  });
-});

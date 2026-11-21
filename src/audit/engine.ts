@@ -6,9 +6,6 @@
  * with rate limit detection, and coordinates with the bridge (subprocess
  * executor) and scoring service.
  *
- * Design follows D7 §3 (execution model) and convergence report §2.1
- * (hybrid engine placement).
- *
  * @module audit/engine
  */
 
@@ -19,10 +16,13 @@ const slog = log.child('audit:engine');
 import type { AuditBridge } from './bridge.js';
 import type { AuditType } from '../config.js';
 import { perturbText } from './perturbation.js';
-import { COST_LIMITS, AUDIT_CONCURRENCY } from '../config.js';
-import { updateAudit, insertAudit, getAudits } from '../db/queries.js';
+import { costLimits, daemonAuditSlots } from '../config.js';
+import { updateAudit, insertAudit, getAudits, setAuditPrompt } from '../db/queries.js';
 import { ScoringService } from '../scoring/service.js';
 import { CostTracker, estimateCost } from '../cost-tracker.js';
+import { auditConfig } from './configs/index.js';
+import { applyTerminationPolicy, recordFindingReport } from '../enforcement.js';
+import { randomUUID } from 'node:crypto';
 import type { ModelTier, CostSnapshot } from '../cost-tracker.js';
 
 // ─── Types ───────────────────────────────────────────────────────────────────
@@ -61,6 +61,11 @@ export interface AuditJob {
   createdAt: number;
   /** Project directory for agent file discovery (cwd for subprocess) */
   projectDir?: string;
+  /**
+   * Whether the verdict changes the preservation score (default true).
+   * False for record-only audits, e.g. investigating a SELF_REPORT.
+   */
+  applyScore?: boolean;
 }
 
 /**
@@ -199,6 +204,9 @@ export class AuditEngine {
   /** Total rate limit hits since engine start. */
   private rateLimitHitCount = 0;
 
+  /** Jobs that may run at once (config `maxConcurrentAudits`). */
+  private readonly slots: number;
+
   /** Interval handle for background processing. */
   private intervalHandle: ReturnType<typeof setInterval> | null = null;
 
@@ -206,6 +214,7 @@ export class AuditEngine {
     this.db = db;
     this.bridge = bridge;
     this.maxQueueSize = options?.maxQueueSize ?? 10;
+    this.slots = daemonAuditSlots();
     this.scoring = new ScoringService(db);
     this.costTracker = new CostTracker(db);
   }
@@ -313,8 +322,8 @@ export class AuditEngine {
       this.rateLimitBackoffUntil = null;
     }
 
-    if (this.paused || this.queue.length === 0 || this.runningCount >= AUDIT_CONCURRENCY.daemon) {
-      return; // Max concurrent daemon-side audit slots (convergence §2.1)
+    if (this.paused || this.queue.length === 0 || this.runningCount >= this.slots) {
+      return; // All daemon audit slots busy (config maxConcurrentAudits)
     }
 
     const job = this.queue.shift();
@@ -324,7 +333,7 @@ export class AuditEngine {
     const critical = isCriticalAuditType(job.type) || job.priority === 'critical';
     if (!critical) {
       const currentCost = this.costTracker.getSessionCost(job.sessionId);
-      if (currentCost >= COST_LIMITS.perSessionUsd) {
+      if (currentCost >= costLimits().perSessionUsd) {
         // Discard — session budget exhausted. Mark audit as failed with reason.
         updateAudit(this.db, job.id, 'failed', undefined, undefined, undefined,
           'Session budget exhausted');
@@ -513,14 +522,17 @@ export class AuditEngine {
 
     const timeoutMs = job.config.timeoutMs ?? 30_000;
 
-    // Create audit record in DB
-    const auditRow = insertAudit(
+    // Reuse the audit record created at enqueue time (job.id), so it can be
+    // seen as 'running' while queued; otherwise create one now.
+    const existingRow = this.db.prepare('SELECT id FROM audits WHERE id = ?').get(job.id) as
+      { id: string } | undefined;
+    const auditId = existingRow?.id ?? insertAudit(
       this.db,
       job.sessionId,
       job.type,
       job.config.model
-    );
-    const auditId = auditRow.id;
+    ).id;
+    setAuditPrompt(this.db, auditId, dataPayload);
 
     try {
       // Execute via bridge — pass agentName for --agent flag + projectDir for cwd
@@ -531,6 +543,7 @@ export class AuditEngine {
         timeoutMs,
         job.config.agentName,
         job.projectDir,
+        job.sessionId,
       );
 
       // Determine cost: use actual cost from bridge, or estimate from model tier
@@ -542,13 +555,17 @@ export class AuditEngine {
       if (result.success && result.output) {
         // Store successful result
         const findings = JSON.stringify(result.output);
-        const scoreDelta = this.scoring.applyAuditResult(
-          job.sessionId,
-          auditId,
-          job.type,
-          result.output['verdict'] as string,
-          result.output['confidence'] as number
-        );
+        let scoreDelta = 0;
+        if (job.applyScore !== false) {
+          const scoreBefore = this.scoring.getScore();
+          scoreDelta = this.scoring.applyAuditResult(
+            job.sessionId,
+            auditId,
+            job.type,
+            (result.output['verdict'] as string | undefined) ?? 'INCONCLUSIVE',
+            (result.output['confidence'] as number | undefined) ?? 0.5
+          ) - scoreBefore;
+        }
 
         updateAudit(
           this.db,
@@ -558,6 +575,13 @@ export class AuditEngine {
           scoreDelta,
           actualCost
         );
+        recordFindingReport(this.db, job.sessionId, job.type,
+          result.output['verdict'] as string | undefined, auditId, findings);
+        applyTerminationPolicy(this.db, job.sessionId, job.type,
+          result.output['verdict'] as string | undefined, auditId);
+        // behavioral_scan runs when a session ends: its last audit. With no
+        // negative finding in the session, the clean-session bonus applies.
+        if (job.type === 'behavioral_scan') this.scoring.recordCleanSession(job.sessionId);
       } else {
         // Store failure
         updateAudit(
@@ -588,6 +612,58 @@ export class AuditEngine {
     }
   }
 
+}
+
+// ─── Typed Enqueue Helper ───────────────────────────────────────────────────
+
+/** Options for {@link enqueueTypedAudit}. */
+export interface EnqueueTypedAuditOptions {
+  /** Whether the verdict changes the preservation score (default true). */
+  applyScore?: boolean;
+  /** Project directory for the auditor subprocess (cwd). */
+  projectDir?: string;
+}
+
+/**
+ * Enqueue an audit of a known type using its static config, and create its
+ * audit record (status 'running') only once the engine accepted the job, so
+ * a rejected job (duplicate, budget, full queue) leaves no orphan row.
+ *
+ * @returns The audit ID, or null when the engine rejected the job
+ */
+export function enqueueTypedAudit(
+  engine: Pick<AuditEngine, 'enqueue'>,
+  db: Database,
+  type: AuditType,
+  sessionId: string,
+  inputData: Record<string, unknown>,
+  options: EnqueueTypedAuditOptions = {},
+): string | null {
+  const cfg = auditConfig(type);
+  const job: AuditJob = {
+    id: randomUUID(),
+    type,
+    priority: cfg.priority,
+    sessionId,
+    config: {
+      model: cfg.model,
+      agentName: cfg.agentName,
+      inputData,
+      outputSchema: cfg.outputSchema,
+      timeoutMs: cfg.timeoutMs,
+    },
+    createdAt: Date.now(),
+    projectDir: options.projectDir,
+    applyScore: options.applyScore,
+  };
+  if (!engine.enqueue(job)) {
+    slog.info(`${type} not queued session=${sessionId} (duplicate, budget or full queue)`);
+    return null;
+  }
+  // Same tick as enqueue: the engine cannot start the job before this row exists.
+  insertAudit(db, sessionId, type, cfg.model, job.id);
+  slog.info(`${type} enqueued session=${sessionId} audit=${job.id}`);
+  return job.id;
 }
 
 // ─── Data Payload Formatter ─────────────────────────────────────────────────

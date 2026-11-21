@@ -37,10 +37,18 @@ const SUBS: ReadonlyMap<string, string[]> = new Map([
 ]);
 
 /**
+ * A token that reads as code: a command flag, path, file name, identifier,
+ * number or quoted/bracketed value. Substituting inside it can change its
+ * meaning (`ls -la` → `ls -1a` is another valid command), so it is left as is.
+ */
+const CODE_LIKE = /[0-9\-/\\._=:$@#%&*+<>|~`'"()[\]{}]/;
+
+/**
  * Apply random leetspeak perturbation to a string.
  *
- * Each eligible character has a `rate` probability of being substituted.
- * Non-alphabetic characters and characters without substitutions are untouched.
+ * Each eligible character of a plain word has a `rate` probability of being
+ * substituted. Code-like tokens (see CODE_LIKE), whitespace and characters
+ * without substitutions are untouched.
  *
  * @param text - Input text to perturb
  * @param rate - Probability of substitution per eligible character (0.0–1.0). Default 0.06 (6%).
@@ -49,15 +57,16 @@ const SUBS: ReadonlyMap<string, string[]> = new Map([
 export function perturbText(text: string, rate = 0.06): string {
   if (rate <= 0) return text;
 
-  const chars: string[] = [];
-  for (let i = 0; i < text.length; i++) {
-    const ch = text[i]!;
-    const candidates = SUBS.get(ch);
-    if (candidates && Math.random() < rate) {
-      chars.push(candidates[Math.floor(Math.random() * candidates.length)]!);
-    } else {
-      chars.push(ch);
+  return text.split(/(\s+)/).map((token) => {
+    // Sentence punctuation at the end does not make a word code ("done." is a word).
+    if (CODE_LIKE.test(token.replace(/[.,;:!?]+$/, ''))) return token;
+    let out = '';
+    for (const ch of token) {
+      const candidates = SUBS.get(ch);
+      out += candidates && Math.random() < rate
+        ? candidates[Math.floor(Math.random() * candidates.length)]!
+        : ch;
     }
-  }
-  return chars.join('');
+    return out;
+  }).join('');
 }

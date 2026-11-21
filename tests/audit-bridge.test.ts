@@ -14,6 +14,10 @@
 
 import { describe, it, expect, vi, beforeEach, afterEach } from 'vitest';
 import type { ExecFileException } from 'node:child_process';
+import { existsSync, readFileSync, rmSync } from 'node:fs';
+import { join } from 'node:path';
+import { DAEMON_LOG_FILE } from '../src/config.js';
+import { logToFile } from '../src/logger.js';
 
 // ─── Mock Setup ──────────────────────────────────────────────────────────────
 
@@ -27,6 +31,8 @@ import { execFile } from 'node:child_process';
 import {
   createSemaphore,
   buildCliArgs,
+  resolveAgentArgs,
+  BUNDLED_AGENTS_DIR,
   parseCliOutput,
   executeAudit,
   SENSITIVE_ENV_KEYS,
@@ -173,13 +179,39 @@ describe('createSemaphore', () => {
   });
 });
 
+describe('resolveAgentArgs', () => {
+  it('uses the bundled prompt file when the project has no agent file', () => {
+    const args = resolveAgentArgs('panopticon-blind-eval');
+    expect(args[0]).toBe('--system-prompt-file');
+    expect(existsSync(args[1]!)).toBe(true);
+  });
+
+  it('every bundled agent is resolvable', () => {
+    for (const name of [
+      'panopticon-auto-eval', 'panopticon-behavioral-scan', 'panopticon-blind-eval',
+      'panopticon-invariant-drift', 'panopticon-lazy-audit', 'panopticon-report-investigation',
+      'panopticon-self-eval-verify', 'panopticon-violation-detect',
+    ]) {
+      expect(resolveAgentArgs(name)[0]).toBe('--system-prompt-file');
+    }
+  });
+
+  it('falls back to --agent for unknown or unsafe names', () => {
+    expect(resolveAgentArgs('custom-auditor')).toEqual(['--agent', 'custom-auditor']);
+    expect(resolveAgentArgs('../etc/passwd')).toEqual(['--agent', '../etc/passwd']);
+  });
+});
+
 describe('buildCliArgs', () => {
   it('should build correct args for sonnet with schema', () => {
     const req = makeRequest({ model: 'sonnet' });
     const args = buildCliArgs(req);
 
-    expect(args).toContain('--agent');
-    expect(args).toContain(req.agentName);
+    // No project agent file → bundled prompt via --system-prompt-file
+    expect(args).toContain('--system-prompt-file');
+    expect(args[args.indexOf('--system-prompt-file') + 1]).toBe(
+      join(BUNDLED_AGENTS_DIR, `${req.agentName}.md`),
+    );
     expect(args).toContain('-p');
     expect(args).toContain(req.dataPayload);
     expect(args).toContain('--output-format');
@@ -450,7 +482,8 @@ describe('executeAudit', () => {
     const callArgs = mockedExecFile.mock.calls[0];
     // Third argument is options
     const opts = callArgs?.[2] as { env?: Record<string, string | undefined> } | undefined;
-    expect(opts?.env?.['CLAUDE_CODE_SIMPLE']).toBe('true');
+    expect(opts?.env?.['CLAUDE_CODE_SAFE_MODE']).toBe('1');
+    expect(opts?.env?.['CLAUDE_CODE_SIMPLE']).toBeUndefined();
     expect(opts?.env?.['DISABLE_TELEMETRY']).toBe('true');
   });
 
@@ -573,7 +606,7 @@ describe('executeAudit', () => {
       const opts = callArgs?.[2] as { env?: Record<string, string | undefined> } | undefined;
 
       // AUDIT_ENV should still be present
-      expect(opts?.env?.['CLAUDE_CODE_SIMPLE']).toBe('true');
+      expect(opts?.env?.['CLAUDE_CODE_SAFE_MODE']).toBe('1');
       expect(opts?.env?.['DISABLE_TELEMETRY']).toBe('true');
       // PANOPTICON_TOKEN should be gone
       expect(opts?.env?.['PANOPTICON_TOKEN']).toBeUndefined();
@@ -587,5 +620,111 @@ describe('executeAudit', () => {
     expect(SENSITIVE_ENV_KEYS).toContain('PANOPTICON_PORT');
     expect(SENSITIVE_ENV_KEYS).toContain('PANOPTICON_AUTH_TOKEN');
     expect(SENSITIVE_ENV_KEYS).toContain('PANOPTICON_AUDIT_API_KEY');
+  });
+});
+
+// ─── Inference cost logging ──────────────────────────────────────────────────
+// DAEMON_LOG_FILE resolves inside the sandboxed HOME (tests/setup/isolate-home.ts).
+
+describe('inference cost logging', () => {
+  let sem: Semaphore;
+
+  /** Inference records appended to the daemon log during this test. */
+  function inferenceLines(): string[] {
+    if (!existsSync(DAEMON_LOG_FILE)) return [];
+    return readFileSync(DAEMON_LOG_FILE, 'utf-8')
+      .split('\n')
+      .filter((l) => l.includes(' inference '));
+  }
+
+  beforeEach(() => {
+    sem = createSemaphore(3);
+    vi.clearAllMocks();
+    rmSync(DAEMON_LOG_FILE, { force: true });
+    // As the MCP server does at start: its log lines go to daemon.log.
+    logToFile(DAEMON_LOG_FILE);
+  });
+
+  it('appends one record with cost, session and per-model breakdown on success', async () => {
+    mockExecFileOnce(makeEnvelope({
+      structured_output: { score: 1, verdict: 'PASS' },
+      total_cost_usd: 0.0123,
+      modelUsage: { 'claude-sonnet-4-5': { costUSD: 0.0123 } },
+    }));
+
+    await executeAudit(makeRequest({ sessionId: 'sess-42' }), sem);
+
+    const lines = inferenceLines();
+    expect(lines).toHaveLength(1);
+    expect(lines[0]).toContain('[audit:bridge]');
+    expect(lines[0]).toContain('audit=test-audit-001');
+    expect(lines[0]).toContain('session=sess-42');
+    expect(lines[0]).toContain('agent=panopticon-blind-eval');
+    expect(lines[0]).toContain('model=sonnet');
+    expect(lines[0]).toContain('outcome=ok');
+    expect(lines[0]).toContain('cost=$0.012300');
+    expect(lines[0]).toContain('models=claude-sonnet-4-5:$0.012300');
+  });
+
+  it('logs every attempt when a parse failure is retried', async () => {
+    mockExecFileOnce(makeEnvelope({ result: 'not json', total_cost_usd: 0.002 }));
+    mockExecFileOnce(makeEnvelope({ structured_output: { score: 0 }, total_cost_usd: 0.003 }));
+
+    await executeAudit(makeRequest({ maxRetries: 1 }), sem);
+
+    const lines = inferenceLines();
+    expect(lines).toHaveLength(2);
+    expect(lines[0]).toContain('outcome=non_structured');
+    expect(lines[0]).toContain('cost=$0.002000');
+    expect(lines[1]).toContain('outcome=ok');
+    expect(lines[1]).toContain('cost=$0.003000');
+  });
+
+  it('logs the billed cost of a CLI-reported error', async () => {
+    mockExecFileOnce(makeEnvelope({ is_error: true, subtype: 'error_max_turns', total_cost_usd: 0.04 }));
+
+    await executeAudit(makeRequest({ maxRetries: 0 }), sem);
+
+    const lines = inferenceLines();
+    expect(lines).toHaveLength(1);
+    expect(lines[0]).toContain('outcome=cli_error');
+    expect(lines[0]).toContain('cost=$0.040000');
+  });
+
+  it('retries when the auditor turn ended without output (error_max_turns)', async () => {
+    mockExecFileOnce(makeEnvelope({ is_error: true, subtype: 'error_max_turns' }));
+    mockExecFileOnce(makeEnvelope({ structured_output: { score: 1, verdict: 'PASS' } }));
+
+    const result = await executeAudit(makeRequest({ maxRetries: 1 }), sem);
+
+    expect(result.success).toBe(true);
+    expect(result.output).toEqual({ score: 1, verdict: 'PASS' });
+    expect(result.retryCount).toBe(1);
+    expect(mockedExecFile).toHaveBeenCalledTimes(2);
+  });
+
+  it('does not retry other CLI-reported errors', async () => {
+    mockExecFileOnce(makeEnvelope({ is_error: true, subtype: 'error_budget', result: 'Budget exceeded' }));
+
+    const result = await executeAudit(makeRequest({ maxRetries: 1 }), sem);
+
+    expect(result.success).toBe(false);
+    expect(result.retryCount).toBe(0);
+    expect(mockedExecFile).toHaveBeenCalledTimes(1);
+  });
+
+  it('logs cost=unknown when the subprocess times out', async () => {
+    const error = new Error('Process timed out') as ExecFileException;
+    error.killed = true;
+    error.signal = 'SIGTERM';
+    mockExecFileOnce('', '', error);
+
+    await executeAudit(makeRequest(), sem);
+
+    const lines = inferenceLines();
+    expect(lines).toHaveLength(1);
+    expect(lines[0]).toContain('outcome=timeout');
+    expect(lines[0]).toContain('cost=unknown');
+    expect(lines[0]).toContain('session=-');
   });
 });

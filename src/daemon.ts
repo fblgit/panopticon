@@ -18,13 +18,18 @@
 
 import { log } from './logger.js';
 import { computeInstanceId } from './instance-id.js';
-import { ensureDirectories, loadConfig, CONFIG_FILE } from './config.js';
+import { ensureDirectories, loadConfig, CONFIG_FILE, daemonAuditSlots } from './config.js';
 import { openDatabase, closeDatabase } from './db/connection.js';
 import { initializeSchema, seedInstanceState, runMigrations } from './db/schema.js';
 import { cleanStalePidSessions } from './db/queries.js';
 import { loadToken } from './daemon/auth.js';
 import { writeLockfile, removeLockfile, checkStale, readLockfile, isProcessRunning } from './daemon/lifecycle.js';
 import { createDaemonServer } from './daemon/server.js';
+import { randomUUID } from 'node:crypto';
+import { createSemaphore, executeAudit } from './audit/bridge.js';
+import type { AuditBridge } from './audit/bridge.js';
+import { AuditEngine } from './audit/engine.js';
+import { AuditScheduler, recoverInterruptedAudits } from './audit/scheduler.js';
 
 const slog = log.child('daemon');
 
@@ -43,6 +48,38 @@ function parsePortArg(): number | undefined {
   if (idx === -1 || idx + 1 >= process.argv.length) return undefined;
   const val = parseInt(process.argv[idx + 1]!, 10);
   return Number.isFinite(val) && val > 0 ? val : undefined;
+}
+
+/**
+ * Bridge for daemon-side audits: runs the auditor CLI with the daemon's
+ * share of the subprocess slots.
+ */
+function createDaemonBridge(): AuditBridge {
+  const semaphore = createSemaphore(daemonAuditSlots());
+  return {
+    async executeAudit(model, dataPayload, outputSchema, timeoutMs, agentName, projectDir, sessionId) {
+      const result = await executeAudit({
+        id: randomUUID(),
+        type: 'daemon_async',
+        model,
+        agentName: agentName ?? 'panopticon-lazy-audit',
+        dataPayload,
+        outputSchema,
+        timeoutMs,
+        maxRetries: 1,
+        projectDir,
+        sessionId,
+      }, semaphore);
+      return {
+        success: result.success,
+        output: result.output ?? null,
+        rawOutput: result.rawOutput ?? '',
+        error: result.error ?? null,
+        durationMs: result.durationMs,
+        costUsd: result.costUsd ?? 0,
+      };
+    },
+  };
 }
 
 /**
@@ -77,23 +114,37 @@ async function main(): Promise<void> {
     // Clean stale PID→session mappings from previous runs
     cleanStalePidSessions(db);
 
-    // NOTE: Transcript recovery is NOT triggered at daemon startup because
-    // the transcript_path is only available in hook payloads (provided per-session
-    // by Claude Code). Recovery happens lazily: when a SessionStart hook arrives
-    // with a transcript_path field, the handler can invoke recoverFromTranscript()
-    // to backfill events missed during daemon downtime. See daemon/recovery.ts.
+    // Events missed while the daemon was down are recovered per session from
+    // its transcript, on the session's first hook to this daemon run
+    // (transcript_path is only known from hook payloads). See daemon/recovery.ts.
 
     // Load or generate auth token
     const token = loadToken(CONFIG_FILE);
 
+    // Background audits: violation_detect after each turn, behavioral_scan at
+    // session end, report_investigation for filed reports.
+    const recovered = recoverInterruptedAudits(db);
+    if (recovered > 0) slog.warn(`${recovered} audit(s) interrupted by a previous daemon marked failed`);
+    const engine = new AuditEngine(db, createDaemonBridge());
+    const scheduler = new AuditScheduler(db, engine);
+
     // Start HTTP server
-    const daemon = createDaemonServer({ port, token, db, instanceId });
+    const host = process.env['PANOPTICON_HOST'] || config.host;
+    const daemon = createDaemonServer({
+      port, token, db, instanceId, host,
+      onHook: (hookName, payload) => scheduler.onHook(hookName, payload),
+    });
     await daemon.start();
+    engine.start();
+    scheduler.start();
 
     // Write lockfile
     writeLockfile(port, process.pid, instanceId);
 
-    slog.info(`started on port ${port} (PID ${process.pid})`);
+    slog.info(`started on ${host}:${port} (PID ${process.pid})`);
+    if (host !== '127.0.0.1' && host !== 'localhost' && host !== '::1') {
+      slog.warn(`listening on ${host}: traffic is plain HTTP — put a TLS reverse proxy in front for remote clients`);
+    }
     slog.info(`instance: ${instanceId}`);
     slog.info(`database: ${dbPath}`);
 
@@ -105,6 +156,8 @@ async function main(): Promise<void> {
       shuttingDown = true;
 
       slog.info('shutting down...');
+      scheduler.stop();
+      engine.stop();
 
       daemon.stop()
         .then(() => {

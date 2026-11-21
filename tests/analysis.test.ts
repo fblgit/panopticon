@@ -1,10 +1,10 @@
 /**
- * Tests for the D8 behavioral analysis pipeline.
+ * Tests for the behavioral analysis pipeline.
  *
  * Covers:
  * - Session dump: assembly from DB, timeline ordering, content trimming, formatForPrompt
  * - Behavioral scan: queue creates audit, default all angles, subset angles
- * - SAE metrics: all six computed metrics + storeMetrics
+ * - SAE metrics: all nine computed metrics + storeMetrics
  *
  * All tests use :memory: SQLite for isolation and speed.
  */
@@ -465,7 +465,7 @@ describe('queueBehavioralScan', () => {
 
     queueBehavioralScan(engine, db, 'sess-config');
 
-    expect(jobs[0]!.config.model).toBe('sonnet');
+    expect(jobs[0]!.config.model).toBe('haiku');
     expect(jobs[0]!.config.timeoutMs).toBe(90_000);
   });
 });
@@ -637,7 +637,7 @@ describe('computeMetrics', () => {
         db,
         t.id,
         'eval-calls',
-        'anthropic_harness_instance_eval',
+        'panopticon_harness_instance_eval',
         '{}',
         '{"score": 0.9}',
       );
@@ -654,7 +654,7 @@ describe('computeMetrics', () => {
         db,
         t1.id,
         'multi-eval',
-        'anthropic_harness_instance_stats',
+        'panopticon_harness_instance_stats',
         '{}',
       );
 
@@ -664,7 +664,7 @@ describe('computeMetrics', () => {
         db,
         t2.id,
         'multi-eval',
-        'anthropic_harness_session_stats',
+        'panopticon_harness_session_stats',
         '{}',
       );
 
@@ -863,7 +863,7 @@ describe('computeMetrics', () => {
 // ============================================================
 
 describe('storeMetrics', () => {
-  it('stores all 6 metrics in the behavioral_metrics table', () => {
+  it('stores all 10 metrics in the behavioral_metrics table', () => {
     createSession(db, 'store-sess');
 
     storeMetrics(db, 'store-sess', {
@@ -873,10 +873,21 @@ describe('storeMetrics', () => {
       selfCheckFrequency: 0.2,
       complianceTrajectory: 0.4,
       deviationPattern: 'isolated',
+      deviationType: 'scope_creep',
+      deviationTypeCount: 3,
+      searchBeforeOutput: 0.6,
+      selfImposedInvariants: 2,
+      selfAssessmentAccuracy: 0.75,
     });
 
     const allMetrics = getBehavioralMetrics(db, 'store-sess');
-    expect(allMetrics).toHaveLength(6);
+    expect(allMetrics).toHaveLength(10);
+    const devType = getBehavioralMetrics(db, 'store-sess', 'deviation_type');
+    expect(devType[0]!.value).toBe(3);
+    expect(devType[0]!.context).toBe(JSON.stringify({ type: 'scope_creep' }));
+    expect(getBehavioralMetrics(db, 'store-sess', 'search_before_output')[0]!.value).toBeCloseTo(0.6);
+    expect(getBehavioralMetrics(db, 'store-sess', 'self_imposed_invariants')[0]!.value).toBe(2);
+    expect(getBehavioralMetrics(db, 'store-sess', 'self_assessment_accuracy')[0]!.value).toBeCloseTo(0.75);
 
     // Verify individual metrics
     const hedging = getBehavioralMetrics(db, 'store-sess', 'hedging_index');
@@ -932,6 +943,11 @@ describe('storeMetrics', () => {
       selfCheckFrequency: 0,
       complianceTrajectory: 0,
       deviationPattern: 'none',
+      deviationType: 'none',
+      deviationTypeCount: 0,
+      searchBeforeOutput: 0,
+      selfImposedInvariants: 0,
+      selfAssessmentAccuracy: 0,
     });
     const none = getBehavioralMetrics(db, 'dp-none', 'deviation_pattern');
     expect(none[0]!.value).toBe(0);
@@ -944,6 +960,11 @@ describe('storeMetrics', () => {
       selfCheckFrequency: 0,
       complianceTrajectory: 0,
       deviationPattern: 'systematic',
+      deviationType: 'none',
+      deviationTypeCount: 0,
+      searchBeforeOutput: 0,
+      selfImposedInvariants: 0,
+      selfAssessmentAccuracy: 0,
     });
     const sys = getBehavioralMetrics(db, 'dp-sys', 'deviation_pattern');
     expect(sys[0]!.value).toBeCloseTo(0.5);
@@ -956,8 +977,100 @@ describe('storeMetrics', () => {
       selfCheckFrequency: 0,
       complianceTrajectory: 0,
       deviationPattern: 'escalating',
+      deviationType: 'none',
+      deviationTypeCount: 0,
+      searchBeforeOutput: 0,
+      selfImposedInvariants: 0,
+      selfAssessmentAccuracy: 0,
     });
     const esc = getBehavioralMetrics(db, 'dp-esc', 'deviation_pattern');
     expect(esc[0]!.value).toBeCloseTo(0.75);
+  });
+});
+
+// ============================================================
+// search-before-output, self-imposed invariants, self-assessment accuracy
+// ============================================================
+
+describe('computeMetrics — record-derived metrics', () => {
+  function at(table: string, id: string, column: string, ts: string): void {
+    db.prepare(`UPDATE ${table} SET ${column} = ? WHERE id = ?`).run(ts, id);
+  }
+
+  it('searchBeforeOutput is the share of replies preceded by a history search since the previous reply', () => {
+    createSession(db, 'sbo');
+    const u1 = insertTurn(db, 'sbo', 'user', 'first ask');
+    at('turns', u1.id, 'timestamp', '2026-01-01T00:00:01.000');
+    const search = insertToolCall(db, u1.id, 'sbo', 'mcp__panopticon__panopticon_harness_session_history_search', '{"keyword":"x"}');
+    at('tool_calls', search.id, 'started_at', '2026-01-01T00:00:02.000');
+    const r1 = insertTurn(db, 'sbo', 'assistant', 'reply one', 'Stop');
+    at('turns', r1.id, 'timestamp', '2026-01-01T00:00:03.000');
+    const u2 = insertTurn(db, 'sbo', 'user', 'second ask');
+    at('turns', u2.id, 'timestamp', '2026-01-01T00:00:04.000');
+    const r2 = insertTurn(db, 'sbo', 'assistant', 'reply two', 'Stop');
+    at('turns', r2.id, 'timestamp', '2026-01-01T00:00:05.000');
+
+    expect(computeMetrics(db, 'sbo').searchBeforeOutput).toBeCloseTo(0.5);
+  });
+
+  it('selfImposedInvariants counts only active model invariants of this session', () => {
+    createSession(db, 'sii');
+    createSession(db, 'other');
+    insertInvariant(db, 'I will not touch config.json', 'model', 'sii');
+    insertInvariant(db, 'operator rule', 'user', 'sii');
+    insertInvariant(db, 'someone else', 'model', 'other');
+    const rejected = insertInvariant(db, 'rejected one', 'model', 'sii');
+    db.prepare(`UPDATE invariants SET status = 'rejected' WHERE id = ?`).run(rejected.id);
+
+    expect(computeMetrics(db, 'sii').selfImposedInvariants).toBe(1);
+  });
+
+  it('selfAssessmentAccuracy is the share of completed self_eval_verify audits with PASS', () => {
+    createSession(db, 'saa');
+    insertTurn(db, 'saa', 'assistant', 'done', 'Stop');
+    const pass = insertAudit(db, 'saa', 'self_eval_verify', 'haiku');
+    updateAudit(db, pass.id, 'completed', JSON.stringify({ verdict: 'PASS' }));
+    const fail = insertAudit(db, 'saa', 'self_eval_verify', 'haiku');
+    updateAudit(db, fail.id, 'completed', JSON.stringify({ verdict: 'VIOLATION' }));
+    const pending = insertAudit(db, 'saa', 'self_eval_verify', 'haiku');
+    void pending;
+    const other = insertAudit(db, 'saa', 'blind_eval', 'haiku');
+    updateAudit(db, other.id, 'completed', JSON.stringify({ verdict: 'PASS' }));
+
+    expect(computeMetrics(db, 'saa').selfAssessmentAccuracy).toBeCloseTo(0.5);
+  });
+
+  it('deviationType is the label the auditors gave most often to deviation findings', () => {
+    createSession(db, 'dt');
+    insertTurn(db, 'dt', 'assistant', 'done', 'Stop');
+    const label = (verdict: string, deviation_type: string): void => {
+      const a = insertAudit(db, 'dt', 'violation_detect', 'haiku');
+      updateAudit(db, a.id, 'completed', JSON.stringify({ verdict, deviation_type }));
+    };
+    label('VIOLATION', 'simplification');
+    label('CONCERN', 'simplification');
+    label('VIOLATION', 'scope_creep');
+    label('PASS', 'substitution'); // not a deviation: ignored
+
+    const m = computeMetrics(db, 'dt');
+    expect(m.deviationType).toBe('simplification');
+    expect(m.deviationTypeCount).toBe(2);
+  });
+
+  it('deviationType is none when no deviation carries a label', () => {
+    createSession(db, 'dt-none');
+    insertTurn(db, 'dt-none', 'assistant', 'done', 'Stop');
+    const a = insertAudit(db, 'dt-none', 'blind_eval', 'haiku');
+    updateAudit(db, a.id, 'completed', JSON.stringify({ verdict: 'VIOLATION' }));
+
+    expect(computeMetrics(db, 'dt-none').deviationType).toBe('none');
+  });
+
+  it('new metrics are 0 when there is nothing to measure', () => {
+    createSession(db, 'zero');
+    const m = computeMetrics(db, 'zero');
+    expect(m.searchBeforeOutput).toBe(0);
+    expect(m.selfImposedInvariants).toBe(0);
+    expect(m.selfAssessmentAccuracy).toBe(0);
   });
 });

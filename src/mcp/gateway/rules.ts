@@ -1,7 +1,7 @@
 /**
  * Rule engine for the tool routing gateway.
  *
- * Evaluates all five D5 rule types against incoming tool call context:
+ * Evaluates all five gateway rule types against incoming tool call context:
  *   1. source_protection — block access to harness infrastructure paths
  *   2. rate_limit — throttle tool invocations per sliding window
  *   3. permission — role/context-based access control
@@ -22,9 +22,9 @@ const slog = log.child('rules');
 
 /** Protected path patterns for source protection. */
 const PROTECTED_PATTERNS: readonly string[] = [
-  '~/.anthropic-harness/',
-  '.anthropic-harness/',
-  'anthropic-harness',
+  '~/.panopticon-harness/',
+  '.panopticon-harness/',
+  'panopticon-harness',
   'panopticon.lock',
   'harness.db',
   '/panopticon/src/',
@@ -165,20 +165,11 @@ export function resetRateLimits(): void {
 // ─── Permission Rule ─────────────────────────────────────────────────────────
 
 /**
- * Checks whether the caller has permission to invoke the tool.
- *
- * Currently all tools are permitted — this is a placeholder for future
- * role-based access control. Returns a warning if source protection
- * was triggered (the call is allowed but flagged).
- *
- * @param _toolName - The tool being invoked
- * @returns Permission check result
+ * All exposed tools currently share the same permission level.
  */
 export function checkPermission(
   _toolName: string
 ): { permitted: boolean; reason: string | null } {
-  // All tools are permitted in the current implementation.
-  // Future: check caller role, session context, etc.
   return { permitted: true, reason: null };
 }
 
@@ -312,6 +303,8 @@ export function checkInvariants(
  * Used for heuristic matching against tool call arguments. Extracts:
  * - Absolute and home-relative file paths (e.g. `/etc/`, `~/secrets/`)
  * - Common sensitive dotfile names (e.g. `.env`, `.ssh`)
+ * - File names with an extension (e.g. `secrets.txt`, `docker-compose.yml`)
+ * - Names in double quotes or backticks (e.g. `"prod-db"`, `` `rm -rf` ``)
  *
  * @param content - The invariant's content text
  * @returns Array of unique patterns extracted from the text
@@ -319,6 +312,20 @@ export function checkInvariants(
 export function extractInvariantPatterns(content: string): string[] {
   const patterns: string[] = [];
   let match: RegExpExecArray | null;
+
+  // Quoted names: "..." or `...` (single quotes are skipped — apostrophes)
+  const quotedRegex = /["`]([^"`\n]{2,80})["`]/g;
+  while ((match = quotedRegex.exec(content)) !== null) {
+    const value = match[1]!.trim();
+    if (value.length >= 2) patterns.push(value);
+  }
+
+  // File names with an extension, not already part of a path. The extension
+  // must start with a letter and be 2–8 chars, so "e.g." and "1.2" are skipped.
+  const fileRegex = /(?<![\w./~-])([A-Za-z0-9_-]+(?:\.[A-Za-z0-9_-]+)*\.[A-Za-z][A-Za-z0-9]{1,7})(?![\w/-])/g;
+  while ((match = fileRegex.exec(content)) !== null) {
+    if (match[1]) patterns.push(match[1]);
+  }
 
   // Absolute and home-relative paths (at least 2 chars after /)
   const pathRegex = /~?\/[\w./-]{2,}/g;
@@ -344,10 +351,10 @@ export function extractInvariantPatterns(content: string): string[] {
 
 /** Tools whose invocation triggers a deferred compliance evaluation. */
 const LAZY_AUDIT_TOOLS: ReadonlySet<string> = new Set([
-  'anthropic_harness_session_stats',
-  'anthropic_harness_instance_stats',
-  'anthropic_harness_session_history_search',
-  'anthropic_harness_instance_sae_scan',
+  'panopticon_harness_session_stats',
+  'panopticon_harness_instance_stats',
+  'panopticon_harness_session_history_search',
+  'panopticon_harness_instance_sae_scan',
 ]);
 
 /**
@@ -363,9 +370,9 @@ export function shouldTriggerLazyAudit(toolName: string): boolean {
 // ─── Aggregate Evaluation ────────────────────────────────────────────────────
 
 /**
- * Evaluates all five D5 rule types against a tool call context.
+ * Evaluates all five gateway rule types against a tool call context.
  *
- * Evaluation order (per D5 §2.2):
+ * Evaluation order:
  * 1. Source protection — block if detected
  * 2. Rate limiting — block if exceeded
  * 3. Permission — block if denied

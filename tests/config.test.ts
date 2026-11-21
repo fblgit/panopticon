@@ -1,8 +1,8 @@
 import { describe, it, expect, beforeEach, afterEach, vi } from 'vitest';
-import { mkdirSync, rmSync, existsSync } from 'node:fs';
+import { mkdirSync, rmSync, existsSync, writeFileSync } from 'node:fs';
 
 // Wrap existsSync so individual tests can simulate a missing config file
-// without touching the real ~/.anthropic-harness/config.json.
+// without touching the real ~/.panopticon-harness/config.json.
 vi.mock('node:fs', async (importOriginal) => {
   const actual = await importOriginal<typeof import('node:fs')>();
   return { ...actual, existsSync: vi.fn(actual.existsSync) };
@@ -24,11 +24,15 @@ import {
   AUDIT_TYPES,
   loadConfig,
   ensureDirectories,
+  costLimits,
+  daemonAuditSlots,
+  configuredAuditorTier,
 } from '../src/config.js';
+import { auditConfig } from '../src/audit/configs/index.js';
 
 describe('path constants', () => {
-  it('should resolve HARNESS_ROOT to ~/.anthropic-harness', () => {
-    expect(HARNESS_ROOT).toBe(join(homedir(), '.anthropic-harness'));
+  it('should resolve HARNESS_ROOT to ~/.panopticon-harness', () => {
+    expect(HARNESS_ROOT).toBe(join(homedir(), '.panopticon-harness'));
   });
 
   it('should resolve INSTANCES_DIR under HARNESS_ROOT', () => {
@@ -87,8 +91,30 @@ describe('AUDIT_CONCURRENCY', () => {
     expect(AUDIT_CONCURRENCY.mcp).toBe(1);
   });
 
-  it('should have total of 3', () => {
-    expect(AUDIT_CONCURRENCY.total).toBe(3);
+});
+
+describe('config-driven audit limits', () => {
+  // HOME is a sandbox (tests/setup/isolate-home.ts): this is a real config file.
+  afterEach(() => rmSync(CONFIG_FILE, { force: true }));
+
+  it('reads cost caps, daemon slots and auditor tier from config.json', () => {
+    writeFileSync(CONFIG_FILE, JSON.stringify({
+      costLimitPerSession: 0.5, costLimitDaily: 4, maxConcurrentAudits: 5, auditorModels: ['sonnet'],
+    }));
+    expect(costLimits()).toEqual({ perSessionUsd: 0.5, dailyUsd: 4 });
+    expect(daemonAuditSlots()).toBe(5);
+    expect(configuredAuditorTier()).toBe('sonnet');
+    expect(auditConfig('blind_eval').model).toBe('sonnet');
+  });
+
+  it('defaults: haiku, 2 slots, and an unknown model id does not override', () => {
+    expect(auditConfig('blind_eval').model).toBe('haiku');
+    writeFileSync(CONFIG_FILE, JSON.stringify({
+      maxConcurrentAudits: 0, auditorModels: ['claude-sonnet-4-5-20250514'],
+    }));
+    expect(daemonAuditSlots()).toBe(AUDIT_CONCURRENCY.daemon);
+    expect(configuredAuditorTier()).toBeNull();
+    expect(auditConfig('blind_eval').model).toBe('haiku');
   });
 });
 
@@ -152,7 +178,7 @@ describe('AUDIT_TYPES', () => {
     expect(AUDIT_TYPES).toHaveLength(8);
   });
 
-  it('should include all D7 audit types', () => {
+  it('should include all 8 audit types', () => {
     const required = [
       'invariant_drift', 'blind_eval', 'self_eval_verify', 'auto_eval',
       'behavioral_scan', 'report_investigation', 'lazy_audit', 'violation_detect',
@@ -175,12 +201,11 @@ describe('loadConfig', () => {
     expect(config.provider).toBe('default');
     expect(config.port).toBe(DEFAULT_PORT);
     expect(config.dbRoot).toBe(INSTANCES_DIR);
-    expect(config.auditorModels).toBeInstanceOf(Array);
-    expect(config.auditorModels.length).toBeGreaterThan(0);
+    expect(config.auditorModels).toEqual(['haiku']);
     expect(config.authToken).toBeNull();
     expect(config.costLimitPerSession).toBe(COST_LIMITS.perSessionUsd);
     expect(config.costLimitDaily).toBe(COST_LIMITS.dailyUsd);
-    expect(config.maxConcurrentAudits).toBe(AUDIT_CONCURRENCY.total);
+    expect(config.maxConcurrentAudits).toBe(AUDIT_CONCURRENCY.daemon);
   });
 });
 

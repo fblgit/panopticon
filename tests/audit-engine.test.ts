@@ -273,6 +273,7 @@ describe('AuditEngine', () => {
         expect.any(Number),
         'panopticon-auto-eval',
         undefined,
+        expect.any(String), // sessionId, for cost logging
       );
     });
 

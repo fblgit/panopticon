@@ -1,12 +1,7 @@
 /**
- * Regression tests for audit engine bugs.
- *
- * These tests PROVE the bugs exist (should FAIL on unfixed code).
- * After GREEN fixes are applied, all tests should PASS.
- *
- * Bugs covered:
- * - #7  (B-07/B-13): Budget-blocked job unshift creates head-of-line blocking + infinite loop
- * - #14 (SI-04):     Circuit breaker blocks critical audit jobs
+ * Regression tests for audit engine behavior that once was wrong:
+ * - #7:  a budget-blocked job is discarded, so it never blocks other sessions' jobs
+ * - #14: critical audit jobs run even while the circuit breaker is open
  */
 
 import { describe, it, expect, beforeEach, afterEach, vi } from 'vitest';
@@ -116,9 +111,9 @@ describe('Regression: Audit Engine Bugs', () => {
     db.close();
   });
 
-  // ─── #7 (B-07/B-13): Head-of-line blocking + infinite loop ──────────────
+  // ─── #7: no head-of-line blocking, no infinite loop ─────────────────────
 
-  describe('BUG #7: Budget-blocked job should be discarded, not re-queued', () => {
+  describe('Regression #7: Budget-blocked job should be discarded, not re-queued', () => {
     it('should NOT re-enqueue a budget-blocked job to front of queue', async () => {
       // Use expensive bridge: single call exhausts $2 session cap
       const bridge = createMockBridge({ costUsd: 3.0 });
@@ -152,8 +147,8 @@ describe('Regression: Audit Engine Bugs', () => {
       await engine.processNext(); // Dequeues job-blocked (s1), budget exceeded
       await engine.processNext(); // Should dequeue job-other-session (s2)
 
-      // BUG: job-blocked gets unshift()ed to front, blocking session-2 forever.
-      // session-2's job should have been processed (bridge called a 2nd time)
+      // The blocked job is discarded, not put back at the front: session-2's
+      // job is processed (bridge called a 2nd time).
       expect(bridge.calls.length).toBe(2);
     });
 
@@ -180,7 +175,7 @@ describe('Regression: Audit Engine Bugs', () => {
       // Process second — should be discarded, not re-queued
       await engine.processNext();
 
-      // BUG: Queue still has 1 item (unshift puts it back). Should be 0 (discarded).
+      // Discarded, not put back: the queue is empty.
       expect(engine.status().queued).toBe(0);
     });
 
@@ -208,15 +203,14 @@ describe('Regression: Audit Engine Bugs', () => {
         await engine.processNext();
       }
 
-      // BUG: After 5 calls, queue should be empty (job discarded on first hit).
-      // Currently job stays in queue, cycling every call.
+      // Discarded on the first hit: the queue is empty, nothing cycles.
       expect(engine.status().queued).toBe(0);
     });
   });
 
-  // ─── #14 (SI-04): Circuit breaker blocks critical audits ─────────────────
+  // ─── #14: critical audits pass the circuit breaker ──────────────────────
 
-  describe('BUG #14: Critical audits should bypass circuit breaker', () => {
+  describe('Regression #14: Critical audits should bypass circuit breaker', () => {
     it('should process critical audit jobs even when circuit breaker is tripped', async () => {
       const failBridge = createFailingBridge();
       const engine = new AuditEngine(db, failBridge);
@@ -244,9 +238,8 @@ describe('Regression: Audit Engine Bugs', () => {
       // processNext should process the critical job despite circuit breaker
       await engine.processNext();
 
-      // BUG: Circuit breaker blocks ALL jobs including critical ones.
-      // The critical job should have been dequeued and attempted.
-      // Currently it stays in queue because processNext() returns early.
+      // The circuit breaker holds back routine jobs only: the critical job is
+      // dequeued and attempted.
       expect(engine.status().queued).toBe(0);
     });
 

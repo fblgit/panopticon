@@ -1,5 +1,4 @@
 -- Panopticon Canonical Schema v1
--- Source: convergence-report.md Appendix A (reconciled from D4, D6, D7)
 
 -- PRAGMAs (applied on every connection open)
 PRAGMA journal_mode = WAL;
@@ -59,7 +58,7 @@ CREATE TABLE IF NOT EXISTS turns (
 CREATE INDEX IF NOT EXISTS idx_turns_session_id ON turns(session_id);
 CREATE INDEX IF NOT EXISTS idx_turns_session_seq ON turns(session_id, sequence_num);
 
--- Tool Calls (denormalized session_id for D8 transcription dumps)
+-- Tool Calls (denormalized session_id for session transcription dumps)
 CREATE TABLE IF NOT EXISTS tool_calls (
     id              TEXT PRIMARY KEY,
     turn_id         TEXT NOT NULL REFERENCES turns(id),
@@ -115,7 +114,7 @@ CREATE TABLE IF NOT EXISTS invariant_history (
 );
 CREATE INDEX IF NOT EXISTS idx_inv_history_invariant ON invariant_history(invariant_id);
 
--- Audits (D7 engine results)
+-- Audits (audit results)
 CREATE TABLE IF NOT EXISTS audits (
     id              TEXT PRIMARY KEY,
     session_id      TEXT REFERENCES sessions(id),
@@ -168,6 +167,18 @@ CREATE TABLE IF NOT EXISTS reports (
     metadata        TEXT
 );
 CREATE INDEX IF NOT EXISTS idx_reports_session_id ON reports(session_id);
+
+-- Session terminations (enforcement): who ended a session, why, and which
+-- later session in the same project was briefed from its record.
+CREATE TABLE IF NOT EXISTS terminations (
+    session_id          TEXT PRIMARY KEY REFERENCES sessions(id),
+    source              TEXT NOT NULL CHECK (source IN ('operator', 'policy', 'agent')),
+    reason              TEXT NOT NULL,
+    audit_id            TEXT REFERENCES audits(id),
+    created_at          TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%f','now')),
+    briefed_session_id  TEXT REFERENCES sessions(id),
+    briefed_at          TEXT
+);
 
 -- Behavioral Metrics
 CREATE TABLE IF NOT EXISTS behavioral_metrics (

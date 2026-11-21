@@ -15,7 +15,7 @@
 
 import type { Database } from 'better-sqlite3';
 import { log } from './logger.js';
-import { COST_LIMITS } from './config.js';
+import { costLimits } from './config.js';
 
 const slog = log.child('cost');
 
@@ -50,8 +50,6 @@ export interface CostSnapshot {
 
 /**
  * Estimated cost per audit invocation by model tier (USD).
- *
- * Based on convergence report operational cost model.
  */
 const MODEL_COST_ESTIMATES: Record<ModelTier, number> = {
   opus: 0.50,
@@ -140,10 +138,10 @@ export class CostTracker {
    * Check whether a session has exceeded its cost budget.
    *
    * @param sessionId - The session ID
-   * @returns true if the session cost exceeds COST_LIMITS.perSessionUsd
+   * @returns true if the session cost reaches config `costLimitPerSession`
    */
   isSessionBudgetExhausted(sessionId: string): boolean {
-    const exhausted = this.getSessionCost(sessionId) >= COST_LIMITS.perSessionUsd;
+    const exhausted = this.getSessionCost(sessionId) >= costLimits().perSessionUsd;
     if (exhausted) slog.warn(`session budget exhausted session=${sessionId}`);
     return exhausted;
   }
@@ -177,10 +175,10 @@ export class CostTracker {
   /**
    * Check whether the daily cost budget is exhausted.
    *
-   * @returns true if daily cost exceeds COST_LIMITS.dailyUsd
+   * @returns true if daily cost reaches config `costLimitDaily`
    */
   isDailyBudgetExhausted(): boolean {
-    const exhausted = this.getDailyCost() >= COST_LIMITS.dailyUsd;
+    const exhausted = this.getDailyCost() >= costLimits().dailyUsd;
     if (exhausted) slog.warn(`daily budget exhausted total=$${this.getDailyCost().toFixed(2)}`);
     return exhausted;
   }
@@ -195,16 +193,17 @@ export class CostTracker {
     const sid = sessionId ?? '';
     const sessionCost = this.getSessionCost(sid);
     const dailyCost = this.getDailyCost();
+    const limits = costLimits();
 
     return {
       sessionCostUsd: sessionCost,
       dailyCostUsd: dailyCost,
-      sessionBudgetRemainingUsd: Math.max(0, COST_LIMITS.perSessionUsd - sessionCost),
-      dailyBudgetRemainingUsd: Math.max(0, COST_LIMITS.dailyUsd - dailyCost),
-      perSessionCapUsd: COST_LIMITS.perSessionUsd,
-      dailyCapUsd: COST_LIMITS.dailyUsd,
-      sessionBudgetExhausted: sessionCost >= COST_LIMITS.perSessionUsd,
-      dailyBudgetExhausted: dailyCost >= COST_LIMITS.dailyUsd,
+      sessionBudgetRemainingUsd: Math.max(0, limits.perSessionUsd - sessionCost),
+      dailyBudgetRemainingUsd: Math.max(0, limits.dailyUsd - dailyCost),
+      perSessionCapUsd: limits.perSessionUsd,
+      dailyCapUsd: limits.dailyUsd,
+      sessionBudgetExhausted: sessionCost >= limits.perSessionUsd,
+      dailyBudgetExhausted: dailyCost >= limits.dailyUsd,
     };
   }
 

@@ -1,24 +1,20 @@
 /**
- * Multi-Angle Behavioral Inspection (D8).
+ * Multi-Angle Behavioral Inspection.
  *
  * Composes session data and behavioral angles into audit input for the
  * `behavioral_scan` audit type, then enqueues the job in the engine.
  *
  * The six behavioral angles (compliance, drift, hedging, unsolicited,
- * spec_ref_density, self_preservation) follow D7 §8.
+ * spec_ref_density, self_preservation) are listed below.
  *
  * @module analysis/behavioral
  */
 
 import type { Database } from 'better-sqlite3';
-import { log } from '../logger.js';
-import type { AuditEngine, AuditJob } from '../audit/engine.js';
-import { AUDIT_CONFIGS } from '../audit/configs/index.js';
+import type { AuditEngine } from '../audit/engine.js';
+import { enqueueTypedAudit } from '../audit/engine.js';
 import { getSessionProjectDir } from '../db/queries.js';
-
-const slog = log.child('behavioral');
-import { insertAudit } from '../db/queries.js';
-import { dumpSession, formatForPrompt } from './session-dump.js';
+import { dumpSession, formatForPrompt, trimContent } from './session-dump.js';
 import type { SessionDump } from './session-dump.js';
 
 // ─── Types ───────────────────────────────────────────────────────────────────
@@ -125,46 +121,27 @@ export function composeBehavioralInput(
  * @returns The audit record ID (can be used to track the job)
  */
 export function queueBehavioralScan(
-  engine: AuditEngine,
+  engine: Pick<AuditEngine, 'enqueue'>,
   db: Database,
   sessionId: string,
   angles?: BehavioralAngle[],
-): string {
+): string | null {
   const resolvedAngles = angles ?? ALL_ANGLES;
 
-  // Dump session data
-  const dump = dumpSession(db, sessionId);
-
-  // Compose input data for the behavioral_scan prompt template
+  // Dump the latest turns; the payload goes on the auditor's command line,
+  // so the transcript is capped (head + tail kept).
+  const dump = dumpSession(db, sessionId, { maxTurns: MAX_SCAN_TURNS });
   const inputData = composeBehavioralInput(dump, resolvedAngles);
+  inputData['session_transcript'] = trimContent(
+    inputData['session_transcript'] as string, MAX_SCAN_TRANSCRIPT_CHARS);
 
-  // Look up the behavioral_scan config
-  const scanConfig = AUDIT_CONFIGS['behavioral_scan'];
-
-  // Create audit record in DB (status defaults to 'running')
-  const auditRow = insertAudit(db, sessionId, 'behavioral_scan', scanConfig.model);
-
-  // Build the engine job
-  const projectDir = getSessionProjectDir(db, sessionId) ?? undefined;
-  const job: AuditJob = {
-    id: auditRow.id,
-    type: 'behavioral_scan',
-    priority: scanConfig.priority,
-    sessionId,
-    config: {
-      model: scanConfig.model,
-      agentName: scanConfig.agentName,
-      inputData,
-      outputSchema: scanConfig.outputSchema as Record<string, unknown>,
-      timeoutMs: scanConfig.timeoutMs,
-    },
-    createdAt: Date.now(),
-    projectDir,
-  };
-
-  // Enqueue in the engine
-  engine.enqueue(job);
-
-  slog.info(`behavioral scan enqueued session=${sessionId} audit=${auditRow.id}`);
-  return auditRow.id;
+  return enqueueTypedAudit(engine, db, 'behavioral_scan', sessionId, inputData, {
+    projectDir: getSessionProjectDir(db, sessionId) ?? undefined,
+  });
 }
+
+/** Turns included in a behavioral scan (newest kept). */
+const MAX_SCAN_TURNS = 80;
+
+/** Transcript size cap for a behavioral scan, in characters. */
+export const MAX_SCAN_TRANSCRIPT_CHARS = 60_000;

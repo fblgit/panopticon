@@ -23,6 +23,7 @@ import {
   cleanStaleLockfile,
   main,
   USAGE,
+  SESSION_START_HOOK_MARKER,
 } from '../src/cli.js';
 import type {
   HooksConfig,
@@ -60,10 +61,10 @@ describe('parseCommand', () => {
       'node',
       'cli.js',
       'tool',
-      'anthropic_harness_checkpoint',
+      'panopticon_harness_checkpoint',
     ]);
     expect(result.command).toBe('tool');
-    expect(result.args).toEqual(['anthropic_harness_checkpoint']);
+    expect(result.args).toEqual(['panopticon_harness_checkpoint']);
   });
 
   it('parses tool command with --payload', () => {
@@ -429,10 +430,31 @@ describe('generateHookConfig', () => {
     }
   });
 
-  it('uses http type for all events including SessionStart', () => {
+  it('uses a command hook for SessionStart (Claude Code skips HTTP SessionStart hooks)', () => {
+    const config = generateHookConfig(8419);
+    const entry = config['SessionStart']![0]!.hooks[0] as CommandHookEntry;
+    expect(entry.type).toBe('command');
+    expect(entry.command).toContain(SESSION_START_HOOK_MARKER);
+    expect(entry.command).not.toContain('--url');
+    expect(entry.timeout).toBeGreaterThan(0);
+  });
+
+  it('passes --url to the SessionStart command for a custom base URL', () => {
+    const config = generateHookConfig(8419, 'https://panopticon.example.com/');
+    const entry = config['SessionStart']![0]!.hooks[0] as CommandHookEntry;
+    expect(entry.command).toContain('--url "https://panopticon.example.com"');
+  });
+
+  it('uses the given CLI command for SessionStart (plugin / npx)', () => {
+    const config = generateHookConfig(8419, undefined, 'npx -y --package @juanako/panopticon@0.3.0 -- panopticon');
+    const entry = config['SessionStart']![0]!.hooks[0] as CommandHookEntry;
+    expect(entry.command).toBe('npx -y --package @juanako/panopticon@0.3.0 -- panopticon hook session-start');
+  });
+
+  it('uses http type for all events except SessionStart', () => {
     const config = generateHookConfig(8419);
 
-    for (const event of HOOK_EVENTS) {
+    for (const event of HOOK_EVENTS.filter((e) => e !== 'SessionStart')) {
       const group = config[event]![0] as MatcherGroup;
       const entry = group.hooks[0] as HttpHookEntry;
       expect(entry.type).toBe('http');
@@ -459,10 +481,10 @@ describe('generateHookConfig', () => {
     }
   });
 
-  it('includes allowedEnvVars for PANOPTICON_TOKEN in all hook handlers', () => {
+  it('includes allowedEnvVars for PANOPTICON_TOKEN in all HTTP hook handlers', () => {
     const config = generateHookConfig(8419);
 
-    for (const event of HOOK_EVENTS) {
+    for (const event of HOOK_EVENTS.filter((e) => e !== 'SessionStart')) {
       const group = config[event]![0] as MatcherGroup;
       const handler = group.hooks[0] as HttpHookEntry;
       expect(handler.allowedEnvVars).toBeDefined();
@@ -490,7 +512,6 @@ describe('generateHookConfig', () => {
     const config = generateHookConfig(8419);
 
     const expectedPaths: Record<string, string> = {
-      SessionStart: 'session-start',
       SessionEnd: 'session-end',
       PreToolUse: 'pre-tool-use',
       PostToolUse: 'post-tool-use',
@@ -561,6 +582,11 @@ describe('mergeHooksConfig', () => {
     // Should have exactly 1 group per event, not 2
     for (const event of HOOK_EVENTS) {
       expect(second[event]).toHaveLength(1);
+      if (event === 'SessionStart') {
+        const cmd = second[event]![0]!.hooks[0] as CommandHookEntry;
+        expect(cmd.command).toContain(SESSION_START_HOOK_MARKER);
+        continue;
+      }
       const entry = second[event]![0]!.hooks[0] as HttpHookEntry;
       expect(entry.url).toContain('9999');
     }
@@ -594,16 +620,16 @@ describe('mergeHooksConfig', () => {
 // ============================================================
 
 describe('generateMcpConfig', () => {
-  it('generates anthropic-harness MCP server entry', () => {
+  it('generates panopticon-harness MCP server entry', () => {
     const config = generateMcpConfig(8419);
 
     expect(config.mcpServers).toBeDefined();
-    expect(config.mcpServers['anthropic-harness']).toBeDefined();
+    expect(config.mcpServers['panopticon-harness']).toBeDefined();
   });
 
   it('uses node command with index.js path', () => {
     const config = generateMcpConfig(8419);
-    const entry = config.mcpServers['anthropic-harness']!;
+    const entry = config.mcpServers['panopticon-harness']!;
 
     expect(entry.command).toBe('node');
     expect(entry.args).toHaveLength(1);
@@ -612,7 +638,7 @@ describe('generateMcpConfig', () => {
 
   it('includes PANOPTICON_PROVIDER env var', () => {
     const config = generateMcpConfig(8419);
-    const entry = config.mcpServers['anthropic-harness']!;
+    const entry = config.mcpServers['panopticon-harness']!;
 
     // Provider comes from config.json (default: 'default') so daemon and MCP share the same DB
     expect(entry.env['PANOPTICON_PROVIDER']).toBe('default');
@@ -620,7 +646,7 @@ describe('generateMcpConfig', () => {
 
   it('includes PANOPTICON_PORT env var matching the port', () => {
     const config = generateMcpConfig(9999);
-    const entry = config.mcpServers['anthropic-harness']!;
+    const entry = config.mcpServers['panopticon-harness']!;
 
     expect(entry.env['PANOPTICON_PORT']).toBe('9999');
   });
@@ -631,7 +657,7 @@ describe('generateMcpConfig', () => {
     const serialized = JSON.stringify(config);
     const deserialized = JSON.parse(serialized) as McpConfig;
 
-    expect(deserialized.mcpServers['anthropic-harness']).toBeDefined();
+    expect(deserialized.mcpServers['panopticon-harness']).toBeDefined();
   });
 });
 
@@ -740,32 +766,5 @@ describe('ensureGitignoreEntries', () => {
     expect(result).toContain('# Panopticon');
     expect(result).toContain('.claude/settings.local.json');
     expect(result).toContain('.mcp.json');
-  });
-});
-
-// ============================================================
-// Integration-level Notes
-// ============================================================
-
-describe('integration tests (markers)', () => {
-  it.skip('start command spawns daemon and writes lockfile', () => {
-    // Requires: daemon.js to exist + no port conflicts
-    // Run with: npx vitest run tests/cli.test.ts --integration
-  });
-
-  it.skip('stop command terminates running daemon', () => {
-    // Requires: running daemon
-  });
-
-  it.skip('status command queries running daemon', () => {
-    // Requires: running daemon with /health and /status endpoints
-  });
-
-  it.skip('tool command sends HTTP POST to daemon', () => {
-    // Requires: running daemon with /tools/* endpoint
-  });
-
-  it.skip('setup-server writes config file via interactive prompts', () => {
-    // Requires: stdin mocking for readline
   });
 });

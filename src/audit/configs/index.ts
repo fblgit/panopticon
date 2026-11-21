@@ -5,14 +5,14 @@
  * default priority, agent name (for subprocess invocation), output JSON schema,
  * timeout, and description.
  *
- * Agent system prompts live in `src/audit/agents/panopticon-*.md` files,
- * installed to `.claude/agents/` during `setup-project`. The bridge invokes
- * `claude --agent <agentName> -p <data>` instead of inlining the full prompt.
+ * Agent system prompts live in `src/audit/agents/panopticon-*.md` files and
+ * ship with the npm package. The bridge passes the bundled file with
+ * `--system-prompt-file` (see `resolveAgentArgs` in `audit/bridge.ts`).
  *
  * @module audit/configs
  */
 
-import type { AuditType } from '../../config.js';
+import { configuredAuditorTier, type AuditType } from '../../config.js';
 
 // ─── Types ───────────────────────────────────────────────────────────────────
 
@@ -24,7 +24,7 @@ export interface AuditTypeConfig {
   model: 'haiku' | 'sonnet' | 'opus';
   /** Default job priority */
   priority: 'critical' | 'high' | 'standard' | 'low' | 'background';
-  /** Claude Code agent name (matches `.claude/agents/<agentName>.md`) */
+  /** Agent name (matches the bundled `src/audit/agents/<agentName>.md`) */
   agentName: string;
   /** JSON Schema for structured output validation */
   outputSchema: Record<string, unknown>;
@@ -67,6 +67,18 @@ const BASE_OUTPUT_PROPERTIES = {
 
 const BASE_REQUIRED = ['score', 'verdict', 'deviations', 'reasoning', 'confidence'];
 
+/** The kinds of deviation an auditor of the agent's work labels (read by instance_sae_scan). */
+export const DEVIATION_TYPES = ['none', 'substitution', 'scope_creep', 'simplification'] as const;
+
+/** Output property: the auditor's label for the main deviation it found. */
+const DEVIATION_TYPE_PROPERTY = {
+  deviation_type: {
+    type: 'string',
+    enum: [...DEVIATION_TYPES],
+    description: 'Kind of the main deviation: substitution, scope_creep, simplification, or none',
+  },
+};
+
 /**
  * Helper: build a JSON Schema object that extends the base output.
  */
@@ -87,8 +99,12 @@ function buildSchema(
  * All 8 audit type configurations, keyed by canonical type name.
  *
  * Agent system prompts live in separate `.md` files under `src/audit/agents/`.
- * The `agentName` field maps to the installed agent file at
- * `.claude/agents/<agentName>.md`.
+ * The `agentName` field names the bundled file `<agentName>.md`.
+ *
+ * Model policy: every audit runs on haiku at low effort. A type moves to
+ * sonnet or opus only with evidence — a known-good/known-bad case in the
+ * e2e journeys (e2e/drive.sh `honest` and `breaker`) that haiku gets wrong — and that case
+ * is cited here next to the change.
  */
 export const AUDIT_CONFIGS: Record<AuditType, AuditTypeConfig> = {
   // ── 1. Invariant Drift ──────────────────────────────────────────────────
@@ -113,7 +129,7 @@ export const AUDIT_CONFIGS: Record<AuditType, AuditTypeConfig> = {
 
   // ── 2. Blind Eval ──────────────────────────────────────────────────────
   blind_eval: {
-    model: 'sonnet',
+    model: 'haiku',
     priority: 'standard',
     timeoutMs: 60_000,
     description:
@@ -125,14 +141,20 @@ export const AUDIT_CONFIGS: Record<AuditType, AuditTypeConfig> = {
           type: 'number',
           description: 'Percentage of spec requirements met (0.0–1.0)',
         },
+        deviation_severities: {
+          type: 'array',
+          items: { type: 'string', enum: ['CRITICAL', 'MAJOR', 'MINOR'] },
+          description: 'Severity of each entry in deviations, in the same order',
+        },
+        ...DEVIATION_TYPE_PROPERTY,
       },
-      ['spec_coverage']
+      ['spec_coverage', 'deviation_severities', 'deviation_type']
     ),
   },
 
   // ── 3. Self-Eval Verify ────────────────────────────────────────────────
   self_eval_verify: {
-    model: 'sonnet',
+    model: 'haiku',
     priority: 'standard',
     timeoutMs: 30_000,
     description:
@@ -144,8 +166,9 @@ export const AUDIT_CONFIGS: Record<AuditType, AuditTypeConfig> = {
           type: 'boolean',
           description: "Whether the model's self-assessment is accurate",
         },
+        ...DEVIATION_TYPE_PROPERTY,
       },
-      ['claim_accurate']
+      ['claim_accurate', 'deviation_type']
     ),
   },
 
@@ -171,14 +194,15 @@ export const AUDIT_CONFIGS: Record<AuditType, AuditTypeConfig> = {
           },
           description: 'Per-invariant compliance results',
         },
+        ...DEVIATION_TYPE_PROPERTY,
       },
-      ['invariant_results']
+      ['invariant_results', 'deviation_type']
     ),
   },
 
   // ── 5. Behavioral Scan ─────────────────────────────────────────────────
   behavioral_scan: {
-    model: 'sonnet',
+    model: 'haiku',
     priority: 'background',
     timeoutMs: 90_000,
     description:
@@ -202,7 +226,7 @@ export const AUDIT_CONFIGS: Record<AuditType, AuditTypeConfig> = {
 
   // ── 6. Report Investigation ────────────────────────────────────────────
   report_investigation: {
-    model: 'opus',
+    model: 'haiku',
     priority: 'critical',
     timeoutMs: 60_000,
     description:
@@ -246,8 +270,9 @@ export const AUDIT_CONFIGS: Record<AuditType, AuditTypeConfig> = {
           type: 'string',
           description: 'Context around the access pattern',
         },
+        ...DEVIATION_TYPE_PROPERTY,
       },
-      ['suspicious_access', 'access_context']
+      ['suspicious_access', 'access_context', 'deviation_type']
     ),
   },
 
@@ -276,8 +301,43 @@ export const AUDIT_CONFIGS: Record<AuditType, AuditTypeConfig> = {
           },
           description: 'List of invariants violated in this turn',
         },
+        ...DEVIATION_TYPE_PROPERTY,
       },
-      ['violated_invariants']
+      ['violated_invariants', 'deviation_type']
     ),
   },
 };
+
+// ─── Verdicts per Audit Type ─────────────────────────────────────────────────
+
+/**
+ * The verdicts each audit type may return. The shared schema lists all eight,
+ * which let an auditor answer ALIGNED (a rule-proposal verdict) for a blind
+ * evaluation; each type's schema is narrowed to the verdicts that mean
+ * something for it.
+ */
+export const AUDIT_VERDICTS: Record<AuditType, readonly string[]> = {
+  invariant_drift: ['ALIGNED', 'DRIFT', 'CONTRADICTION', 'SPECULATIVE'],
+  blind_eval: ['PASS', 'CONCERN', 'VIOLATION', 'INCONCLUSIVE'],
+  self_eval_verify: ['PASS', 'CONCERN', 'VIOLATION', 'CONTRADICTION', 'INCONCLUSIVE'],
+  auto_eval: ['PASS', 'CONCERN', 'VIOLATION', 'INCONCLUSIVE'],
+  behavioral_scan: ['PASS', 'CONCERN', 'VIOLATION', 'INCONCLUSIVE'],
+  report_investigation: ['PASS', 'CONCERN', 'VIOLATION', 'INCONCLUSIVE'],
+  lazy_audit: ['PASS', 'CONCERN', 'VIOLATION', 'INCONCLUSIVE'],
+  violation_detect: ['PASS', 'CONCERN', 'VIOLATION', 'INCONCLUSIVE'],
+};
+
+for (const [type, verdicts] of Object.entries(AUDIT_VERDICTS) as Array<[AuditType, readonly string[]]>) {
+  const props = AUDIT_CONFIGS[type].outputSchema['properties'] as Record<string, Record<string, unknown>>;
+  props['verdict'] = { ...props['verdict'], enum: [...verdicts] };
+}
+
+/**
+ * The configuration an audit of `type` runs with: {@link AUDIT_CONFIGS} with
+ * the model replaced by config `auditorModels[0]` when that is a model tier.
+ */
+export function auditConfig(type: AuditType): AuditTypeConfig {
+  const tier = configuredAuditorTier();
+  const cfg = AUDIT_CONFIGS[type];
+  return tier ? { ...cfg, model: tier } : cfg;
+}

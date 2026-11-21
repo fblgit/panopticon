@@ -1,19 +1,14 @@
 /**
  * Session Propagation Tests
  *
- * Reproduces the real-world bug where the MCP server's invariant drift audit
- * shows "[no user messages in session]" despite hooks successfully recording
- * user turns to the database.
- *
- * The real-world flow:
- * 1. Daemon starts, opens DB with provider from config (e.g. "default")
- * 2. Claude Code starts → fires SessionStart hook → daemon creates session "abc123"
- * 3. Claude Code spawns MCP stdio server (child process)
- * 4. MCP server opens DB with provider from env (PANOPTICON_PROVIDER)
- * 5. MCP server resolves session (PID lookup → fallback → create new)
- * 6. User types messages → hooks store turns under "abc123"
- * 7. Claude calls MCP tool (propose invariant) → composeDriftAuditInput(db, mcpSessionId)
- * 8. If mcpSessionId ≠ "abc123" → empty turns → "[no user messages in session]"
+ * The MCP server must act on the session of the Claude Code process that
+ * started it, never on another session's record:
+ * 1. The SessionStart command hook sends its ancestor PIDs (they include the
+ *    `claude` process) as `panopticon_ancestor_pids`.
+ * 2. The daemon maps each ancestor PID to the session.
+ * 3. The MCP server takes the session of its nearest mapped ancestor, at
+ *    each tool call (it starts before SessionStart; /clear and resume start
+ *    a new session in the same process).
  */
 
 import { describe, it, expect, beforeEach, afterEach } from 'vitest';
@@ -21,19 +16,19 @@ import Database from 'better-sqlite3';
 import { randomUUID } from 'node:crypto';
 import { initializeSchema, seedInstanceState, runMigrations } from '../src/db/schema.js';
 import {
-  createSession,
-  getActiveSession,
-  getActiveSessionWithTurns,
   getSessionByPid,
   registerPidSession,
   getTurns,
 } from '../src/db/queries.js';
 import {
   handleSessionStart,
+  handleSessionEnd,
   handleUserPromptSubmit,
   handleStop,
 } from '../src/daemon/hooks/handlers.js';
 import { composeDriftAuditInput } from '../src/invariants/drift-detection.js';
+import { ancestorPids } from '../src/process-ancestry.js';
+import { withAncestorPids } from '../src/cli.js';
 
 let db: Database.Database;
 
@@ -48,264 +43,77 @@ afterEach(() => {
   db.close();
 });
 
+/** The MCP server's lookup: nearest mapped ancestor wins. */
+function nearestSession(ancestors: number[]): string | undefined {
+  for (const pid of ancestors) {
+    const s = getSessionByPid(db, pid);
+    if (s) return s.id;
+  }
+  return undefined;
+}
+
+describe('process ancestry', () => {
+  it('reads this process\'s ancestors, nearest first, without PID 1', () => {
+    const chain = ancestorPids();
+    expect(chain[0]).toBe(process.ppid);
+    expect(chain).not.toContain(1);
+    expect(new Set(chain).size).toBe(chain.length);
+  });
+
+  it('the SessionStart hook adds its ancestors to the payload', () => {
+    const out = JSON.parse(withAncestorPids('{"session_id":"s1","cwd":"/p"}')) as Record<string, unknown>;
+    expect(out['session_id']).toBe('s1');
+    expect(out['panopticon_ancestor_pids']).toEqual(ancestorPids());
+    expect(withAncestorPids('not json')).toBe('not json');
+  });
+});
+
 describe('Session Propagation — Real-World Flow', () => {
+  // claude (500) runs under a shell (400). Its hook runs as 700 → 600 (sh) → 500.
+  // Its MCP server runs as 800 → 750 (npx) → 500.
+  const HOOK_ANCESTORS = [600, 500, 400];
+  const MCP_ANCESTORS = [750, 500, 400];
 
-  /**
-   * Happy path: SessionStart fires first, MCP uses getActiveSession.
-   */
-  it('drift audit sees user messages when SessionStart fires before MCP resolves', () => {
-    const claudeSessionId = 'claude-session-' + randomUUID();
+  it('the MCP server finds its own session through the shared claude ancestor', () => {
+    handleSessionStart(db, { session_id: 'mine', cwd: '/p', panopticon_ancestor_pids: HOOK_ANCESTORS });
+    handleUserPromptSubmit(db, { session_id: 'mine', prompt: 'set invariant: grounded decisions only' });
 
-    // ── Step 1: Daemon receives SessionStart hook ──────────────
-    handleSessionStart(db, {
-      session_id: claudeSessionId,
-      hook_event_name: 'SessionStart',
-      model: 'claude-sonnet-4-6',
-    });
-
-    // ── Step 2: Daemon receives UserPromptSubmit hooks ─────────
-    handleUserPromptSubmit(db, {
-      session_id: claudeSessionId,
-      hook_event_name: 'UserPromptSubmit',
-      prompt: 'whats panopticon',
-    });
-    handleUserPromptSubmit(db, {
-      session_id: claudeSessionId,
-      hook_event_name: 'UserPromptSubmit',
-      prompt: 'set invariant: grounded decisions only',
-    });
-
-    // Verify turns were stored
-    const allTurns = getTurns(db, claudeSessionId);
-    const userTurns = allTurns.filter(t => t.role === 'user');
-    expect(userTurns).toHaveLength(2);
-
-    // ── Step 3: MCP server resolves session ────────────────────
-    const mcpSession = getActiveSession(db);
-    expect(mcpSession).toBeDefined();
-    expect(mcpSession!.id).toBe(claudeSessionId);
-
-    // ── Step 4: Drift audit finds the messages ─────────────────
-    const driftInput = composeDriftAuditInput(db, mcpSession!.id, 'evidence-based only', 'user constraint');
-    const userMessages = driftInput['user_messages'] as string;
-    expect(userMessages).not.toBe('[no user messages in session]');
-    expect(userMessages).toContain('whats panopticon');
-    expect(userMessages).toContain('grounded decisions');
+    const resolved = nearestSession(MCP_ANCESTORS);
+    expect(resolved).toBe('mine');
+    const drift = composeDriftAuditInput(db, resolved!, 'evidence-based only', 'user constraint');
+    expect(drift['user_messages'] as string).toContain('grounded decisions');
   });
 
-  it('drift audit sees user messages via PID-based resolution', () => {
-    const claudeSessionId = 'claude-session-' + randomUUID();
-    const claudePid = 12345;
+  it('never attaches to another session that merely has turns', () => {
+    // An older session elsewhere, with activity, from another claude process.
+    handleSessionStart(db, { session_id: 'other', cwd: '/q', panopticon_ancestor_pids: [900, 400] });
+    handleUserPromptSubmit(db, { session_id: 'other', prompt: 'one-word reply please' });
+    // This claude's session has just started: no turns yet.
+    handleSessionStart(db, { session_id: 'mine', cwd: '/p', panopticon_ancestor_pids: HOOK_ANCESTORS });
 
-    handleSessionStart(db, { session_id: claudeSessionId, hook_event_name: 'SessionStart' });
-    registerPidSession(db, claudePid, claudeSessionId);
-
-    handleUserPromptSubmit(db, {
-      session_id: claudeSessionId,
-      hook_event_name: 'UserPromptSubmit',
-      prompt: 'hello world',
-    });
-
-    const pidSession = getSessionByPid(db, claudePid);
-    expect(pidSession).toBeDefined();
-    expect(pidSession!.id).toBe(claudeSessionId);
-
-    const driftInput = composeDriftAuditInput(db, pidSession!.id, 'test invariant');
-    const userMessages = driftInput['user_messages'] as string;
-    expect(userMessages).toContain('hello world');
+    expect(nearestSession(MCP_ANCESTORS)).toBe('mine');
   });
 
-  /**
-   * BUG SCENARIO 1: MCP creates own session before SessionStart fires.
-   * This happens when MCP server spawns before Claude fires SessionStart.
-   */
-  it('BUG: MCP creates own session before hooks → drift audit empty', () => {
-    const claudeSessionId = 'claude-session-' + randomUUID();
+  it('follows /clear: the next SessionStart in the same claude process takes over', () => {
+    handleSessionStart(db, { session_id: 'before-clear', cwd: '/p', panopticon_ancestor_pids: HOOK_ANCESTORS });
+    handleSessionEnd(db, { session_id: 'before-clear', reason: 'clear' });
+    handleSessionStart(db, { session_id: 'after-clear', cwd: '/p', panopticon_ancestor_pids: HOOK_ANCESTORS });
 
-    // MCP starts FIRST — no sessions exist
-    const mcpSessionId = randomUUID();
-    createSession(db, mcpSessionId);
-
-    // THEN hooks arrive
-    handleSessionStart(db, { session_id: claudeSessionId, hook_event_name: 'SessionStart' });
-    handleUserPromptSubmit(db, {
-      session_id: claudeSessionId,
-      hook_event_name: 'UserPromptSubmit',
-      prompt: 'set invariant: evidence-based only',
-    });
-
-    // Two sessions exist, MCP has the wrong one
-    expect(mcpSessionId).not.toBe(claudeSessionId);
-
-    // MCP's session has zero user turns
-    const driftInput = composeDriftAuditInput(db, mcpSessionId, 'test');
-    expect(driftInput['user_messages'] as string).toBe('[no user messages in session]');
+    expect(nearestSession(MCP_ANCESTORS)).toBe('after-clear');
   });
 
-  /**
-   * BUG SCENARIO 2 (THE ACTUAL PRODUCTION BUG):
-   * Daemon restarts mid-session. SessionStart already fired in the previous
-   * daemon lifecycle. New daemon has no PID mapping. MCP server restarts too,
-   * calls getActiveSession. If MCP's stale session is still 'active', it wins.
-   *
-   * Even if only ONE active session exists, if the MCP server created its own
-   * session in a previous lifecycle, that stale session might still be active.
-   */
-  it('BUG: daemon restart loses PID mapping → MCP uses stale session', () => {
-    const claudeSessionId = 'claude-' + randomUUID();
+  it('two claude processes under the same shell each resolve their own session', () => {
+    handleSessionStart(db, { session_id: 'a', cwd: '/p', panopticon_ancestor_pids: [601, 501, 400] });
+    handleSessionStart(db, { session_id: 'b', cwd: '/p', panopticon_ancestor_pids: [602, 502, 400] });
 
-    // ── Previous lifecycle: MCP created a session ──────────────
-    const staleMcpSessionId = 'stale-mcp-' + randomUUID();
-    createSession(db, staleMcpSessionId);
-
-    // ── Previous lifecycle: hooks created Claude's session ──────
-    handleSessionStart(db, { session_id: claudeSessionId, hook_event_name: 'SessionStart' });
-
-    // ── Daemon restarts. PID mapping is gone. ──────────────────
-    // (pid_sessions was cleaned on startup, or never existed)
-
-    // ── New hooks arrive (no SessionStart — session already exists)
-    handleUserPromptSubmit(db, {
-      session_id: claudeSessionId,
-      hook_event_name: 'UserPromptSubmit',
-      prompt: 'this is a real user message',
-    });
-
-    // ── MCP restarts. No PID mapping. Falls back to getActiveSession.
-    // getActiveSession returns most recent by started_at.
-    // If Claude's session was created after MCP's stale one, it wins.
-    // But if MCP's was created later (or same instant), MCP's wins.
-    const active = getActiveSession(db);
-    expect(active).toBeDefined();
-
-    // Even if getActiveSession returns the right one NOW,
-    // the MCP server already has staleMcpSessionId from its startup.
-    // It doesn't re-query.
-    const driftInput = composeDriftAuditInput(db, staleMcpSessionId, 'test');
-    expect(driftInput['user_messages'] as string).toBe('[no user messages in session]');
+    expect(nearestSession([751, 501, 400])).toBe('a');
+    expect(nearestSession([752, 502, 400])).toBe('b');
   });
 
-  /**
-   * BUG SCENARIO 3 (CONFIRMED FROM LOGS):
-   * No SessionStart hook in daemon logs at all.
-   * Hooks go straight to user-prompt. This means SessionStart
-   * either doesn't fire, or fired to a previous daemon instance.
-   * Without SessionStart, no PID mapping is created.
-   */
-  it('BUG: no SessionStart hook → no PID mapping → MCP creates own session', () => {
-    const claudeSessionId = 'claude-' + randomUUID();
-
-    // ── No SessionStart ever fires to this daemon ──────────────
-    // Hooks arrive directly for UserPromptSubmit (ensureSession creates session lazily)
-    handleUserPromptSubmit(db, {
-      session_id: claudeSessionId,
-      hook_event_name: 'UserPromptSubmit',
-      prompt: 'first message',
-    });
-    handleUserPromptSubmit(db, {
-      session_id: claudeSessionId,
-      hook_event_name: 'UserPromptSubmit',
-      prompt: 'second message',
-    });
-
-    // Verify turns stored under Claude's session
-    const turns = getTurns(db, claudeSessionId);
-    expect(turns.filter(t => t.role === 'user')).toHaveLength(2);
-
-    // ── MCP server starts. No PID mapping. No prior sessions (or stale ones). ──
-    // It creates its own session.
-    const mcpSessionId = 'mcp-' + randomUUID();
-    createSession(db, mcpSessionId);
-
-    // ── Drift audit on MCP's session → EMPTY ──────────────────
-    const driftInput = composeDriftAuditInput(db, mcpSessionId, 'test');
-    expect(driftInput['user_messages'] as string).toBe('[no user messages in session]');
-  });
-
-  /**
-   * FIX: getActiveSessionWithTurns finds the session where hooks actually
-   * stored user messages, regardless of SessionStart timing or PID mapping.
-   */
-  it('FIX: getActiveSessionWithTurns finds session with actual user activity', () => {
-    const claudeSessionId = 'claude-' + randomUUID();
-    const mcpSessionId = 'mcp-' + randomUUID();
-
-    // MCP creates empty session first
-    createSession(db, mcpSessionId);
-
-    // Hooks create Claude's session and store turns
-    handleSessionStart(db, { session_id: claudeSessionId, hook_event_name: 'SessionStart' });
-    handleUserPromptSubmit(db, {
-      session_id: claudeSessionId,
-      hook_event_name: 'UserPromptSubmit',
-      prompt: 'real user message',
-    });
-
-    // getActiveSession might return either (non-deterministic order)
-    // But getActiveSessionWithTurns always returns the one with user turns
-    const sessionWithTurns = getActiveSessionWithTurns(db);
-    expect(sessionWithTurns).toBeDefined();
-    expect(sessionWithTurns!.id).toBe(claudeSessionId);
-
-    // Drift audit on this session works
-    const driftInput = composeDriftAuditInput(db, sessionWithTurns!.id, 'test');
-    expect(driftInput['user_messages'] as string).toContain('real user message');
-  });
-
-  /**
-   * FIX: Reproduces bug scenario 3 (no SessionStart) but with the fix applied.
-   * getActiveSessionWithTurns finds the hook-created session even without PID.
-   */
-  it('FIX: no SessionStart hook → getActiveSessionWithTurns still finds correct session', () => {
-    const claudeSessionId = 'claude-' + randomUUID();
-
-    // No SessionStart — hooks create session lazily via ensureSession
-    handleUserPromptSubmit(db, {
-      session_id: claudeSessionId,
-      hook_event_name: 'UserPromptSubmit',
-      prompt: 'first message',
-    });
-    handleUserPromptSubmit(db, {
-      session_id: claudeSessionId,
-      hook_event_name: 'UserPromptSubmit',
-      prompt: 'second message',
-    });
-
-    // MCP would normally create its own session. But now it checks
-    // getActiveSessionWithTurns first.
-    const resolved = getActiveSessionWithTurns(db);
-    expect(resolved).toBeDefined();
-    expect(resolved!.id).toBe(claudeSessionId);
-
-    const driftInput = composeDriftAuditInput(db, resolved!.id, 'test');
-    const msgs = driftInput['user_messages'] as string;
-    expect(msgs).toContain('first message');
-    expect(msgs).toContain('second message');
-  });
-
-  /**
-   * FIX: daemon restart scenario — stale MCP session exists but the
-   * session with turns is correctly identified.
-   */
-  it('FIX: daemon restart with stale MCP session → finds session with turns', () => {
-    // Stale MCP session from previous lifecycle (no turns)
-    const staleMcpSessionId = 'stale-mcp-' + randomUUID();
-    createSession(db, staleMcpSessionId);
-
-    // Claude's session with actual user activity
-    const claudeSessionId = 'claude-' + randomUUID();
-    handleSessionStart(db, { session_id: claudeSessionId, hook_event_name: 'SessionStart' });
-    handleUserPromptSubmit(db, {
-      session_id: claudeSessionId,
-      hook_event_name: 'UserPromptSubmit',
-      prompt: 'real message after restart',
-    });
-
-    // getActiveSessionWithTurns skips the stale empty session
-    const resolved = getActiveSessionWithTurns(db);
-    expect(resolved).toBeDefined();
-    expect(resolved!.id).toBe(claudeSessionId);
-    expect(resolved!.id).not.toBe(staleMcpSessionId);
+  it('ignores PID 1 and non-integer values in the payload', () => {
+    handleSessionStart(db, { session_id: 's', cwd: '/p', panopticon_ancestor_pids: [1, 'x', 3.5, 500] });
+    expect(getSessionByPid(db, 1)).toBeUndefined();
+    expect(getSessionByPid(db, 500)?.id).toBe('s');
   });
 });
 
@@ -367,5 +175,19 @@ describe('Session Propagation — Edge Cases', () => {
     const assistantTurns = turns.filter(t => t.role === 'assistant');
     expect(assistantTurns).toHaveLength(1);
     expect(assistantTurns[0]!.content).toContain('panopticon');
+  });
+
+  it('Stop hook updates the behavioral metrics after each assistant turn', () => {
+    const sessionId = 'stop-metrics-' + randomUUID();
+    handleSessionStart(db, { session_id: sessionId, hook_event_name: 'SessionStart' });
+    handleStop(db, { session_id: sessionId, hook_event_name: 'Stop', last_assistant_message: 'maybe done' });
+
+    const types = (db.prepare("SELECT metric_type FROM behavioral_metrics WHERE session_id = ? AND metric_type != 'readme_first_turn'").all(sessionId) as { metric_type: string }[])
+      .map((r) => r.metric_type).sort();
+    expect(types).toEqual([
+      'compliance_trajectory', 'deviation_pattern', 'deviation_type', 'hedging_index', 'search_before_output',
+      'self_assessment_accuracy', 'self_check_frequency', 'self_imposed_invariants',
+      'spec_ref_density', 'unsolicited_ratio',
+    ]);
   });
 });
