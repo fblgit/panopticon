@@ -54,7 +54,7 @@
   "devDependencies": {
     "@eslint/js": "^10.0.1",
     "@types/better-sqlite3": "^7.6.0",
-    "@types/node": "^22.0.0",
+    "@types/node": "^26.6.6",
     "eslint": "^10.0.3",
     "typescript": "^5.7.0",
     "typescript-eslint": "^8.56.1",
